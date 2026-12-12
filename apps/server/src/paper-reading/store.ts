@@ -206,16 +206,14 @@ export class PaperReadingStore {
     return join(this.filesDir, `${paperId}.pdf`);
   }
 
-  /** 淘汰 files/ 中过旧的副本，避免长期累计占满磁盘。刚写入的 keepPaperId 优先保留。 */
-  async enforcePinnedFilesQuota(keepPaperId?: string): Promise<void> {
+  private async measurePinnedFiles(): Promise<Array<{ path: string; size: number; mtimeMs: number; paperId: string }>> {
     let names: string[];
     try {
       names = await readdir(this.filesDir);
     } catch {
-      return;
+      return [];
     }
     const entries: Array<{ path: string; size: number; mtimeMs: number; paperId: string }> = [];
-    let total = 0;
     for (const name of names) {
       if (!name.toLowerCase().endsWith('.pdf')) continue;
       const filePath = join(this.filesDir, name);
@@ -223,28 +221,53 @@ export class PaperReadingStore {
         const info = await stat(filePath);
         if (!info.isFile()) continue;
         entries.push({ path: filePath, size: info.size, mtimeMs: info.mtimeMs, paperId: name.slice(0, -4) });
-        total += info.size;
       } catch { /* skip unreadable */ }
     }
-    if (total <= MAX_PINNED_FILES_BYTES) return;
+    return entries;
+  }
+
+  /** 淘汰可安全删除的旧副本。刚写入的 keepPaperId 优先保留。返回淘汰后总字节数。 */
+  async enforcePinnedFilesQuota(keepPaperId?: string): Promise<number> {
+    const entries = await this.measurePinnedFiles();
+    let total = entries.reduce((sum, entry) => sum + entry.size, 0);
+    if (total <= MAX_PINNED_FILES_BYTES) return total;
     entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
     for (const entry of entries) {
       if (total <= MAX_PINNED_FILES_BYTES) break;
       if (keepPaperId && entry.paperId === keepPaperId) continue;
-      // 上传原件会被定期清理；若 lastPath 已不可读，pin 是唯一副本，不能淘汰。
-      if (!(await this.hasAlternateReadableSource(entry.paperId, entry.path))) continue;
+      // 上传目录会被 7 天 GC；只有工作区仍可读的副本才算「可淘汰」。
+      if (!(await this.hasDurableAlternateSource(entry.paperId, entry.path))) continue;
       try {
         await rm(entry.path, { force: true });
         total -= entry.size;
       } catch { /* best-effort */ }
     }
+    return total;
   }
 
-  /** 除指定 pin 外，是否还有内容仍匹配 paperId 的可读源（通常是未替换的 lastPath）。 */
-  private async hasAlternateReadableSource(paperId: string, pinnedPath: string): Promise<boolean> {
+  /** 写入新 pin 前确保配额：无法腾出空间则拒绝，避免目录持续超过上限。 */
+  private async ensurePinnedQuotaForNewFile(newBytes: number, keepPaperId: string): Promise<void> {
+    const entries = await this.measurePinnedFiles();
+    let total = entries.reduce((sum, entry) => sum + entry.size, 0);
+    if (total + newBytes <= MAX_PINNED_FILES_BYTES) return;
+    total = await this.enforcePinnedFilesQuota(keepPaperId);
+    if (total + newBytes > MAX_PINNED_FILES_BYTES) {
+      throw new RuntimeError('PAPER_STORAGE_FULL', '文献固定副本目录已满，请清理后再打开', 507);
+    }
+  }
+
+  /** 上传路径会过期，不能当作 pin 之外的持久源。 */
+  private isEphemeralUploadPath(filePath: string): boolean {
+    const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+    return normalized.includes('/.agentdock/uploads/');
+  }
+
+  /** 除指定 pin 外，是否还有内容匹配且不会被上传 GC 清掉的可读源。 */
+  private async hasDurableAlternateSource(paperId: string, pinnedPath: string): Promise<boolean> {
     const record = await this.getPaper(paperId);
     if (!record?.lastPath) return false;
     if (normalizePathKey(record.lastPath) === normalizePathKey(pinnedPath)) return false;
+    if (this.isEphemeralUploadPath(record.lastPath)) return false;
     if (!existsSync(record.lastPath)) return false;
     try {
       const bytes = await readFile(record.lastPath);
@@ -259,7 +282,7 @@ export class PaperReadingStore {
     try {
       raw = await readFile(this.indexPath, 'utf8');
     } catch (error) {
-      // ENOENT = 首次安装或尚无索引。损坏路径会写入 corrupt 哨兵，不会落到这里。
+      // ENOENT = 首次安装或尚无索引。损坏路径会原地写成 corrupt 哨兵，不会先删出空窗。
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyIndex();
       throw new RuntimeError('PAPER_INDEX_UNAVAILABLE', '文献索引暂时不可用', 503);
     }
@@ -279,10 +302,11 @@ export class PaperReadingStore {
       };
     } catch (error) {
       if (error instanceof RuntimeError) throw error;
+      // 先法医备份，再原地原子写成哨兵——中间读者要么看到旧坏 JSON，要么看到哨兵，不会 ENOENT。
       try {
-        await rename(this.indexPath, `${this.indexPath}.corrupt-${Date.now()}`);
+        await writeFile(`${this.indexPath}.corrupt-${Date.now()}`, raw, 'utf8');
       } catch {
-        /* best-effort forensic rename */
+        /* best-effort forensic copy */
       }
       try {
         await writeJsonAtomic(this.indexPath, { version: 1, corrupt: true, byPath: {}, papers: {} });
@@ -396,6 +420,7 @@ export class PaperReadingStore {
       const targetPinned = this.pinnedPdfPath(paperId);
       if (input.pinCopy || existsSync(targetPinned)) {
         if (!existsSync(targetPinned)) {
+          await this.ensurePinnedQuotaForNewFile(bytes.length, paperId);
           await mkdir(this.filesDir, { recursive: true });
           const tmpPdf = `${targetPinned}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
           // 写入已哈希的同一份 bytes，避免等锁期间源路径被替换后 pin 到错误内容。

@@ -345,6 +345,8 @@ export function PaperReaderPanel({
     if (targetKey && targetKey !== lastOpenedKeyRef.current) {
       lastOpenedKeyRef.current = targetKey;
       if (isMissingPlaceholder && initialTitle?.trim()) {
+        // 使在途 openDocument 失效，避免稍后返回覆盖占位标签状态。
+        openSeqRef.current += 1;
         setOpeningPaper(false);
         setOpenError(L(
           `《${initialTitle.trim()}》已关闭且找不到原文件（可能已被移动或删除）。`,

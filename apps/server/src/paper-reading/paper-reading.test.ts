@@ -553,6 +553,22 @@ describe('PaperReadingStore & routes', () => {
     expect(viaPin?.path).toBe(store.pinnedPdfPath(pinned.paperId));
   });
 
+  it('does not treat upload lastPath as a durable alternate when evicting pins', async () => {
+    const dir = makeTempDir('paper-pin-upload-');
+    const store = new PaperReadingStore(join(dir, 'store'));
+    const uploadPath = join(dir, '.agentdock', 'uploads', 'ses-1', 'tmp.pdf');
+    mkdirSync(join(dir, '.agentdock', 'uploads', 'ses-1'), { recursive: true });
+    writeFileSync(uploadPath, MINIMAL_PDF);
+    const paper = await store.openPaper({ filePath: uploadPath, sessionId: 'ses-1', pinCopy: true });
+    expect(existsSync(store.pinnedPdfPath(paper.paperId))).toBe(true);
+    // 模拟上传 GC：删掉原件后，配额淘汰不得拿掉唯一 pin
+    rmSync(uploadPath, { force: true });
+    const before = await store.resolveReadablePdfPath(paper.paperId);
+    expect(before?.path).toBe(store.pinnedPdfPath(paper.paperId));
+    await store.enforcePinnedFilesQuota('other-keep');
+    expect(existsSync(store.pinnedPdfPath(paper.paperId))).toBe(true);
+  });
+
   it('does not clobber the paper index when index.json is corrupt', async () => {
     const dir = makeTempDir('paper-index-corrupt-');
     const store = new PaperReadingStore(join(dir, 'store'));

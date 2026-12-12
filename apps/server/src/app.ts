@@ -693,9 +693,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       : undefined;
     const createClaim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
     const createRole: 'master' | 'session' = createClaim?.kind === 'session' ? 'session' : 'master';
-    // 先校验文献文件可读（用 master 跳过会话归属），避免 start 后因 422 留下孤儿会话。
+    // 先展开文献（master 预检），避免 start 后因 422 留下孤儿会话；master 直接复用该结果。
+    let expandedInitial: string | undefined;
     if (trimmedInitialPrompt) {
-      await expandPaperReadingAgentPrompt(paperReadingStore, 'preflight', 'master', trimmedInitialPrompt);
+      expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, 'preflight', 'master', trimmedInitialPrompt);
     }
     const session = await runtime.start({
       agentId,
@@ -711,8 +712,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ...(deferStart !== undefined ? { deferStart } : {})
     });
     if (!trimmedInitialPrompt) return session;
-    // 建会话后再按真实 sessionId / 分享角色做一次展开（含会话归属校验）。
-    const expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, createRole, trimmedInitialPrompt);
+    try {
+      // 分享角色需按真实 sessionId 再校验归属；master 复用预检展开，避免二次展开窗口丢文献。
+      if (createRole === 'session') {
+        expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, 'session', trimmedInitialPrompt);
+      }
+    } catch (error) {
+      await runtime.stop(session.id).catch(() => undefined);
+      throw error;
+    }
     const initialTask = clientMessageId || expandedInitial
       ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', expandedInitial ?? trimmedInitialPrompt, undefined, undefined, clientMessageId)
       : await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue');

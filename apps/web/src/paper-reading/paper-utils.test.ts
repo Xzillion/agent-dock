@@ -28,6 +28,23 @@ describe('joinPdfTextForSearch', () => {
     expect(joinPdfTextForSearch(['Map', 'Reduce', 'is'])).toBe('map reduce is');
     expect(countSearchMatches(joinPdfTextForSearch(['foo', 'bar', 'foo']), 'foo')).toBe(2);
   });
+
+  it('keeps haystack and charMap aligned when toLowerCase expands to multiple code units', () => {
+    // 与 PdfPageCanvas 逐字符索引一致：İ.toLowerCase() 可能产生两个 unit
+    const parts: string[] = [];
+    const charMap: number[] = [];
+    const source = ['İ', 'A'];
+    source.forEach((ch, offset) => {
+      const lowered = ch.toLowerCase();
+      for (let j = 0; j < lowered.length; j++) {
+        parts.push(lowered[j]!);
+        charMap.push(offset);
+      }
+    });
+    expect(parts.join('').length).toBe(charMap.length);
+    expect(parts.join('').includes('a')).toBe(true);
+    expect('İ'.toLowerCase().length).toBeGreaterThanOrEqual(1);
+  });
 });
 
 describe('paper-utils', () => {

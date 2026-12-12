@@ -65,7 +65,13 @@ describe('share paper reading gate e2e', () => {
       peekRecentSendByClientMessageId: vi.fn(async () => undefined),
       steerQueued: vi.fn(async () => ({ ...leakTask, steerOutcome: 'injected' as const })),
       updateQueued: vi.fn(async () => leakTask)
-    };
+    } as any;
+    // 第二次同 clientMessageId：peek 命中后不得再 dispatch（模拟文献已丢时仍 202 重放）
+    let peekCalls = 0;
+    runtime.peekRecentSendByClientMessageId = vi.fn(async () => {
+      peekCalls += 1;
+      return peekCalls > 1 ? leakTask : undefined;
+    });
 
     const app = await buildApp(runtime as any, { webAuth: { enabled: true, secret }, lark: { env: {} } });
     apps.push(app);
@@ -134,6 +140,17 @@ describe('share paper reading gate e2e', () => {
     const sendSent = sendRes.json()?.task?.sentPrompt as string;
     expect(sendSent).toContain('[文件] [redacted]');
     expect(sendSent).not.toContain('private.pdf');
+    expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+
+    const replayRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses_share/send?t=${sessionToken}`,
+      payload: { prompt: '请解释这段', clientMessageId: 'msg-1' },
+      ...remote
+    });
+    expect(replayRes.statusCode).toBe(202);
+    expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+    expect(replayRes.json()?.task?.sentPrompt).toContain('[文件] [redacted]');
 
     const steerRes = await app.inject({
       method: 'POST',

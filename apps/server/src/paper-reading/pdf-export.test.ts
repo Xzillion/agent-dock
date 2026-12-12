@@ -6,6 +6,20 @@ import type { PaperAnnotation } from './types.js';
 const SAMPLE_RECT = { x: 0.1, y: 0.2, w: 0.5, h: 0.04 };
 
 describe('displayRectToPdfBox', () => {
+  it('offsets all corners by a non-zero CropBox origin', () => {
+    const mapped = displayRectToPdfBox(SAMPLE_RECT, 612, 792, 40, 60, 0)!;
+    const expected = [
+      40 + 0.1 * 612, 60 + (1 - 0.2) * 792,
+      40 + 0.6 * 612, 60 + (1 - 0.2) * 792,
+      40 + 0.1 * 612, 60 + (1 - 0.24) * 792,
+      40 + 0.6 * 612, 60 + (1 - 0.24) * 792
+    ];
+    expect(mapped.quads).toHaveLength(8);
+    for (let i = 0; i < 8; i++) {
+      expect(mapped.quads[i]).toBeCloseTo(expected[i]!, 5);
+    }
+  });
+
   it('uses fixed expected coordinates for 0°/90°/180°/270°', () => {
     const cases: Array<{ rot: number; quads: number[] }> = [
       {

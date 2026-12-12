@@ -302,8 +302,12 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
                 prevWasSpace = true;
               }
             } else {
-              parts.push(ch.toLowerCase());
-              charMap.push({ node, offset: i });
+              // İ → "i̇"（多 code unit）：haystack 与 charMap 必须同长度，否则搜索高亮错位。
+              const lowered = ch.toLowerCase();
+              for (let j = 0; j < lowered.length; j++) {
+                parts.push(lowered[j]!);
+                charMap.push({ node, offset: i });
+              }
               prevWasSpace = false;
             }
           }
