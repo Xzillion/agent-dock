@@ -479,28 +479,27 @@ export class PaperReadingStore {
   }
 
   /**
-   * 解析 paperId 对应的可读 PDF。优先用 pinned 副本；工作区 lastPath 必须内容哈希仍等于 paperId，
-   * 否则同路径被替换后会读到另一份文献。再回退到索引里其它仍指向该 paperId 的路径。
+   * 读取并返回内容哈希仍等于 paperId 的 PDF 字节。
+   * 调用方应直接使用返回的 bytes 响应，避免「校验路径 → 再打开」之间被覆盖的竞态。
    */
-  async resolveReadablePdfPath(paperId: string): Promise<{ path: string; record: PaperDocumentRecord } | undefined> {
+  async readVerifiedPdfBytes(paperId: string): Promise<{ bytes: Buffer; path: string; record: PaperDocumentRecord } | undefined> {
     const record = await this.getPaper(paperId);
     if (!record) return undefined;
 
-    const matchesPaperId = async (filePath: string, trustPinnedName: boolean): Promise<boolean> => {
-      if (!existsSync(filePath)) return false;
-      if (trustPinnedName && normalizePathKey(filePath) === normalizePathKey(this.pinnedPdfPath(paperId))) {
-        return true;
-      }
+    const tryRead = async (filePath: string): Promise<{ bytes: Buffer; path: string; record: PaperDocumentRecord } | undefined> => {
+      if (!existsSync(filePath)) return undefined;
       try {
         const bytes = await readFile(filePath);
-        return paperIdFromPdfBytes(bytes) === paperId;
+        if (paperIdFromPdfBytes(bytes) !== paperId) return undefined;
+        return { bytes, path: filePath, record };
       } catch {
-        return false;
+        return undefined;
       }
     };
 
-    if (record.pinnedPath && await matchesPaperId(record.pinnedPath, true)) {
-      return { path: record.pinnedPath, record };
+    if (record.pinnedPath) {
+      const pinned = await tryRead(record.pinnedPath);
+      if (pinned) return pinned;
     }
 
     const candidates: string[] = [];
@@ -518,11 +517,19 @@ export class PaperReadingStore {
     }
 
     for (const candidate of candidates) {
-      if (await matchesPaperId(candidate, false)) {
-        return { path: candidate, record };
-      }
+      const hit = await tryRead(candidate);
+      if (hit) return hit;
     }
     return undefined;
+  }
+
+  /**
+   * 解析 paperId 对应的可读 PDF 路径（会校验内容哈希）。
+   * 需要提供文件字节时请用 readVerifiedPdfBytes，以免二次打开路径时被覆盖。
+   */
+  async resolveReadablePdfPath(paperId: string): Promise<{ path: string; record: PaperDocumentRecord } | undefined> {
+    const verified = await this.readVerifiedPdfBytes(paperId);
+    return verified ? { path: verified.path, record: verified.record } : undefined;
   }
 
   async updateReadingState(paperId: string, patch: UpdateReadingStateInput): Promise<PaperDocumentRecord> {

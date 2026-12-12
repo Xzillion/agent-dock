@@ -553,6 +553,27 @@ describe('PaperReadingStore & routes', () => {
     expect(viaPin?.path).toBe(store.pinnedPdfPath(pinned.paperId));
   });
 
+  it('returns verified bytes so a path overwritten after resolve cannot be served', async () => {
+    const dir = makeTempDir('paper-verify-bytes-');
+    const store = new PaperReadingStore(join(dir, 'store'));
+    const pdfA = join(dir, 'A.pdf');
+    const pdfB = join(dir, 'B.pdf');
+    writeFileSync(pdfA, MINIMAL_PDF);
+    writeFileSync(pdfB, MINIMAL_PDF);
+    const paper = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: false });
+    await store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: false });
+
+    const otherPdf = Buffer.from('%PDF-1.4\noverwritten\n%%EOF\n', 'latin1');
+    writeFileSync(pdfB, otherPdf);
+    const verified = await store.readVerifiedPdfBytes(paper.paperId);
+    expect(verified).toBeDefined();
+    expect(Buffer.compare(verified!.bytes, MINIMAL_PDF)).toBe(0);
+    expect(verified!.bytes.includes(Buffer.from('overwritten'))).toBe(false);
+
+    writeFileSync(pdfA, otherPdf);
+    await expect(store.readVerifiedPdfBytes(paper.paperId)).resolves.toBeUndefined();
+  });
+
   it('does not treat upload lastPath as a durable alternate when evicting pins', async () => {
     const dir = makeTempDir('paper-pin-upload-');
     const store = new PaperReadingStore(join(dir, 'store'));

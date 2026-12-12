@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { ServerResponse } from 'node:http';
-import { createReadStream, existsSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
@@ -498,28 +498,28 @@ export async function registerPaperReadingRoutes(
     };
   });
 
-  /** 流式返回 PDF 二进制（带 ETag / 304，pdf.js 加载不重复下载）。 */
+  /** 返回已校验内容哈希的 PDF 二进制（带 ETag / 304，pdf.js 加载不重复下载）。 */
   app.get<{ Params: { id: string; paperId: string } }>('/api/sessions/:id/papers/:paperId/file', async (request, reply) => {
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
     const role = getRole(request);
-    const resolved = await store.resolveReadablePdfPath(request.params.paperId);
-    if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能访问本会话文献');
-    const realPath = assertReadableRealPath(resolved.path, { role, cwd: session.cwd, sessionId: session.id });
-    const info = await stat(realPath);
-    const etag = `"paper-${resolved.record.paperId}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
+    const verified = await store.readVerifiedPdfBytes(request.params.paperId);
+    if (!verified) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
+    assertSessionAccess(verified.record, role, session.id, '会话分享链接只能访问本会话文献');
+    assertReadableRealPath(verified.path, { role, cwd: session.cwd, sessionId: session.id });
+    const etag = `"paper-${verified.record.paperId}-${verified.bytes.length}"`;
     reply.header('ETag', etag);
     reply.header('Cache-Control', 'private, max-age=3600');
     reply.header('X-Content-Type-Options', 'nosniff');
     if (request.headers['if-none-match'] === etag) {
       return reply.code(304).send();
     }
-    const safeName = basename(resolved.record.fileName || `${resolved.record.paperId}.pdf`).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+    const safeName = basename(verified.record.fileName || `${verified.record.paperId}.pdf`).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
     reply.header('Content-Type', 'application/pdf');
-    reply.header('Content-Length', String(info.size));
+    reply.header('Content-Length', String(verified.bytes.length));
     reply.header('Content-Disposition', `inline; filename="${safeName}"`);
-    return reply.send(createReadStream(realPath));
+    // 直接发送已校验字节，避免校验后再次打开路径时被同路径替换。
+    return reply.send(verified.bytes);
   });
 
   /** 导出写入标准 PDF /Annot 层的带批注 PDF（兼容 Zotero 6/7 原生导入与主流阅读器）。 */
@@ -527,14 +527,14 @@ export async function registerPaperReadingRoutes(
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
     const role = getRole(request);
-    const resolved = await store.resolveReadablePdfPath(request.params.paperId);
-    if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能导出本会话文献');
-    const realPath = assertReadableRealPath(resolved.path, { role, cwd: session.cwd, sessionId: session.id });
-    const rawBytes = await readFile(realPath);
+    const verified = await store.readVerifiedPdfBytes(request.params.paperId);
+    if (!verified) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
+    assertSessionAccess(verified.record, role, session.id, '会话分享链接只能导出本会话文献');
+    assertReadableRealPath(verified.path, { role, cwd: session.cwd, sessionId: session.id });
+    const rawBytes = verified.bytes;
     const annotations = role === 'session'
-      ? resolved.record.annotations.filter(item => annotationInSession(item, session.id))
-      : resolved.record.annotations;
+      ? verified.record.annotations.filter(item => annotationInSession(item, session.id))
+      : verified.record.annotations;
     let exported: Uint8Array;
     try {
       exported = await exportAnnotatedPdf(rawBytes, annotations);
@@ -545,7 +545,7 @@ export async function registerPaperReadingRoutes(
         422
       );
     }
-    const baseTitle = (resolved.record.title || resolved.record.paperId).replace(/[\\/:*?"<>|]/g, '_').trim() || resolved.record.paperId;
+    const baseTitle = (verified.record.title || verified.record.paperId).replace(/[\\/:*?"<>|]/g, '_').trim() || verified.record.paperId;
     const downloadName = `${baseTitle}-annotated.pdf`;
     const safeAscii = downloadName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
     reply.header('Content-Type', 'application/pdf');
