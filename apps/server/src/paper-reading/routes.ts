@@ -476,7 +476,8 @@ export async function registerPaperReadingRoutes(
       ...(uploadOriginalName ? { fileName: uploadOriginalName } : {}),
       ...(body.title ? { title: body.title } : uploadOriginalName ? { title: uploadOriginalName.replace(/\.pdf$/i, '') } : {}),
       sessionId: session.id,
-      pinCopy: resolvedPath.isUpload
+      // 工作区 PDF 也固定内容副本：否则 lastPath 被同路径替换后，按 paperId 读取会拿到另一份文献。
+      pinCopy: true
     });
     return {
       paper: paperForRole(paper, role, { sessionId: session.id, cwd: session.cwd, homeDir }),

@@ -142,6 +142,10 @@ function isValidPaperId(paperId: string): boolean {
   return /^[a-f0-9]{16,64}$/.test(paperId);
 }
 
+function paperIdFromPdfBytes(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+}
+
 function mergeSessionIds(existing: { sessionIds?: string[]; lastSessionId?: string } | undefined, sessionId?: string): string[] {
   const ids = [...(existing?.sessionIds ?? [])];
   if (existing?.lastSessionId && !ids.includes(existing.lastSessionId)) ids.push(existing.lastSessionId);
@@ -352,7 +356,7 @@ export class PaperReadingStore {
     if (!header.includes('%PDF-')) {
       throw new RuntimeError('INVALID_PDF', '文件不是有效的 PDF 文档', 400);
     }
-    const paperId = createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+    const paperId = paperIdFromPdfBytes(bytes);
     const diskFileName = basename(input.filePath);
     const preferredFileName = input.fileName?.trim() || diskFileName;
     const rawRequestedTitle = input.title?.trim();
@@ -423,14 +427,49 @@ export class PaperReadingStore {
     });
   }
 
+  /**
+   * 解析 paperId 对应的可读 PDF。优先用 pinned 副本；工作区 lastPath 必须内容哈希仍等于 paperId，
+   * 否则同路径被替换后会读到另一份文献。再回退到索引里其它仍指向该 paperId 的路径。
+   */
   async resolveReadablePdfPath(paperId: string): Promise<{ path: string; record: PaperDocumentRecord } | undefined> {
     const record = await this.getPaper(paperId);
     if (!record) return undefined;
-    if (record.pinnedPath && existsSync(record.pinnedPath)) {
+
+    const matchesPaperId = async (filePath: string, trustPinnedName: boolean): Promise<boolean> => {
+      if (!existsSync(filePath)) return false;
+      if (trustPinnedName && normalizePathKey(filePath) === normalizePathKey(this.pinnedPdfPath(paperId))) {
+        return true;
+      }
+      try {
+        const bytes = await readFile(filePath);
+        return paperIdFromPdfBytes(bytes) === paperId;
+      } catch {
+        return false;
+      }
+    };
+
+    if (record.pinnedPath && await matchesPaperId(record.pinnedPath, true)) {
       return { path: record.pinnedPath, record };
     }
-    if (record.lastPath && existsSync(record.lastPath)) {
-      return { path: record.lastPath, record };
+
+    const candidates: string[] = [];
+    if (record.lastPath) candidates.push(record.lastPath);
+    try {
+      const index = await this.readIndex();
+      for (const [pathKey, id] of Object.entries(index.byPath)) {
+        if (id !== paperId) continue;
+        if (record.pinnedPath && normalizePathKey(record.pinnedPath) === pathKey) continue;
+        if (record.lastPath && normalizePathKey(record.lastPath) === pathKey) continue;
+        candidates.push(pathKey);
+      }
+    } catch {
+      /* 索引不可用时仍尝试 lastPath */
+    }
+
+    for (const candidate of candidates) {
+      if (await matchesPaperId(candidate, false)) {
+        return { path: candidate, record };
+      }
     }
     return undefined;
   }

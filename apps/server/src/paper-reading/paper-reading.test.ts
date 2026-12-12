@@ -463,27 +463,42 @@ describe('PaperReadingStore & routes', () => {
     await app.close();
   });
 
-  it('re-validates the real path before streaming so a swapped symlink cannot expose sensitive files', async () => {
+  it('serves the pinned copy so swapping the workspace path to a sensitive symlink cannot leak', async () => {
     const homeDir = makeTempDir('paper-toctou-home-');
     const ws = makeTempDir('paper-toctou-ws-');
     const pdfPath = join(ws, 'swap.pdf');
     writeFileSync(pdfPath, MINIMAL_PDF);
     const sshDir = join(homeDir, '.ssh');
     mkdirSync(sshDir, { recursive: true });
-    writeFileSync(join(sshDir, 'id_rsa.pdf'), MINIMAL_PDF);
+    writeFileSync(join(sshDir, 'id_rsa.pdf'), Buffer.from('%PDF-1.4\nsensitive-secret\n%%EOF\n', 'latin1'));
 
     const { app, runtime, store } = createFakeApp(ws, homeDir);
     await registerPaperReadingRoutes(app, runtime, { store, homeDir });
     const openRes = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/open', payload: { path: 'swap.pdf' } });
     const { paper, fileUrl } = openRes.json();
+    expect(paper.pinnedPath || openRes.json().paper).toBeTruthy();
 
     rmSync(pdfPath);
     symlinkSync(join(sshDir, 'id_rsa.pdf'), pdfPath);
 
+    // 打开时已 pin：工作区换成敏感软链后仍提供原 PDF 字节，不会跟到 .ssh
     const fileRes = await app.inject({ method: 'GET', url: fileUrl });
-    expect(fileRes.statusCode).toBe(403);
+    expect(fileRes.statusCode).toBe(200);
+    expect(Buffer.from(fileRes.rawPayload).includes(Buffer.from('sensitive-secret'))).toBe(false);
     const exportRes = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${paper.paperId}/export-pdf` });
-    expect(exportRes.statusCode).toBe(403);
+    expect(exportRes.statusCode).toBe(200);
+
+    // 无 pin、仅 lastPath 指向敏感软链时，读取前 realpath 复验仍应 403
+    const unpinnedDir = makeTempDir('paper-toctou-unpin-');
+    const unpinnedStore = new PaperReadingStore(join(unpinnedDir, 'store'));
+    const only = join(unpinnedDir, 'only.pdf');
+    writeFileSync(only, MINIMAL_PDF);
+    const rec = await unpinnedStore.openPaper({ filePath: only, sessionId: 'ses-1', pinCopy: false });
+    rmSync(only);
+    symlinkSync(join(sshDir, 'id_rsa.pdf'), only);
+    // 内容已变（敏感文件字节不同）→ resolve 找不到匹配；若内容碰巧相同也会被路由层敏感路径拦住
+    const resolved = await unpinnedStore.resolveReadablePdfPath(rec.paperId);
+    expect(resolved).toBeUndefined();
 
     await app.close();
   });
@@ -499,6 +514,43 @@ describe('PaperReadingStore & routes', () => {
     expect(res.statusCode).toBe(403);
     expect(called).toBe(false);
     await app.close();
+  });
+
+  it('resolves paperId to content-matching bytes after lastPath is overwritten', async () => {
+    const dir = makeTempDir('paper-stale-path-');
+    const store = new PaperReadingStore(join(dir, 'store'));
+    const pdfA = join(dir, 'A.pdf');
+    const pdfB = join(dir, 'B.pdf');
+    writeFileSync(pdfA, MINIMAL_PDF);
+    writeFileSync(pdfB, MINIMAL_PDF);
+
+    // 不 pin：模拟旧记录只靠 lastPath；先开 A 再开 B，lastPath 落在 B
+    const paper = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: false });
+    await store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: false });
+    expect((await store.getPaper(paper.paperId))?.lastPath).toBe(pdfB);
+
+    // 覆盖 B 为另一份 PDF：内容哈希不再等于原 paperId
+    const otherPdf = Buffer.from(
+      '%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\nstartxref\n0\n%%EOF\nother-content\n',
+      'latin1'
+    );
+    writeFileSync(pdfB, otherPdf);
+
+    const resolved = await store.resolveReadablePdfPath(paper.paperId);
+    expect(resolved).toBeDefined();
+    // Windows 索引键可能是小写路径；比较时归一化
+    expect(resolved!.path.replace(/\\/g, '/').toLowerCase()).toBe(pdfA.replace(/\\/g, '/').toLowerCase());
+
+    // 唯一路径也被覆盖且无其它候选、无 pin：必须 fail-closed
+    writeFileSync(pdfA, otherPdf);
+    await expect(store.resolveReadablePdfPath(paper.paperId)).resolves.toBeUndefined();
+
+    // 打开时 pin 后，即使 lastPath 被换，仍读得到原内容副本
+    writeFileSync(pdfA, MINIMAL_PDF);
+    const pinned = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: true });
+    writeFileSync(pdfA, otherPdf);
+    const viaPin = await store.resolveReadablePdfPath(pinned.paperId);
+    expect(viaPin?.path).toBe(store.pinnedPdfPath(pinned.paperId));
   });
 
   it('does not clobber the paper index when index.json is corrupt', async () => {
