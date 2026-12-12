@@ -556,8 +556,26 @@ export const useDockStore = create<Store>(set => ({
         saveSessionReadingState(owner, { open: true, ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}), page: nextPage });
         return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
       }
-      // 显式指定了标题但既未打开也查不到 paperId/path：仍新开标签让阅读器展示明确的「文件已关闭且找不到」提示
+      // 显式指定了标题但既未打开也查不到 paperId/path：复用同标题 missing: 占位，避免连点堆标签
       if (reopenTitle) {
+        const missingId = `missing:${reopenTitle}`;
+        const missingIndex = state.tabs.findIndex(item =>
+          item.kind === 'paper'
+          && item.ownerSessionId === owner
+          && item.paperId === missingId
+        );
+        if (missingIndex >= 0) {
+          const existing = state.tabs[missingIndex]!;
+          const tabs = [...state.tabs];
+          tabs[missingIndex] = {
+            ...existing,
+            paperPage: nextPage,
+            paperAnchorText: cleanAnchor,
+            paperNonce: (existing.paperNonce ?? 0) + 1
+          };
+          const view: PaneView = { paneOpen: true, activeTabId: existing.id };
+          return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+        }
         const base = `paper:${owner}`;
         let tabId = state.tabs.some(item => item.id === base) ? `${base}:${paperTabSeq++}` : base;
         while (state.tabs.some(item => item.id === tabId)) {
@@ -568,7 +586,7 @@ export const useDockStore = create<Store>(set => ({
           kind: 'paper',
           ownerSessionId: owner,
           anchorSessionId: sessionId,
-          paperId: `missing:${reopenTitle}`,
+          paperId: missingId,
           paperTitle: reopenTitle,
           paperPage: nextPage,
           ...(cleanAnchor ? { paperAnchorText: cleanAnchor } : {}),

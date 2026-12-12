@@ -231,10 +231,26 @@ export class PaperReadingStore {
     for (const entry of entries) {
       if (total <= MAX_PINNED_FILES_BYTES) break;
       if (keepPaperId && entry.paperId === keepPaperId) continue;
+      // 上传原件会被定期清理；若 lastPath 已不可读，pin 是唯一副本，不能淘汰。
+      if (!(await this.hasAlternateReadableSource(entry.paperId, entry.path))) continue;
       try {
         await rm(entry.path, { force: true });
         total -= entry.size;
       } catch { /* best-effort */ }
+    }
+  }
+
+  /** 除指定 pin 外，是否还有内容仍匹配 paperId 的可读源（通常是未替换的 lastPath）。 */
+  private async hasAlternateReadableSource(paperId: string, pinnedPath: string): Promise<boolean> {
+    const record = await this.getPaper(paperId);
+    if (!record?.lastPath) return false;
+    if (normalizePathKey(record.lastPath) === normalizePathKey(pinnedPath)) return false;
+    if (!existsSync(record.lastPath)) return false;
+    try {
+      const bytes = await readFile(record.lastPath);
+      return paperIdFromPdfBytes(bytes) === paperId;
+    } catch {
+      return false;
     }
   }
 
@@ -243,25 +259,35 @@ export class PaperReadingStore {
     try {
       raw = await readFile(this.indexPath, 'utf8');
     } catch (error) {
-      // 仅首次安装（文件不存在）视为空目录；其它读失败不得当成空，否则后续 upsert 会整表覆盖。
+      // ENOENT = 首次安装或尚无索引。损坏路径会写入 corrupt 哨兵，不会落到这里。
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyIndex();
       throw new RuntimeError('PAPER_INDEX_UNAVAILABLE', '文献索引暂时不可用', 503);
     }
     try {
-      const parsed = JSON.parse(raw) as Partial<PaperIndexFile>;
+      const parsed = JSON.parse(raw) as Partial<PaperIndexFile> & { corrupt?: boolean };
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('index root must be object');
+      }
+      // 损坏后写入的哨兵：后续请求继续 503，不会因备份改名后的 ENOENT 被当成空库。
+      if (parsed.corrupt === true) {
+        throw new RuntimeError('PAPER_INDEX_CORRUPT', '文献索引已损坏，拒绝覆盖写入', 503);
       }
       return {
         version: 1,
         byPath: parsed.byPath && typeof parsed.byPath === 'object' && !Array.isArray(parsed.byPath) ? parsed.byPath : {},
         papers: parsed.papers && typeof parsed.papers === 'object' && !Array.isArray(parsed.papers) ? parsed.papers : {}
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof RuntimeError) throw error;
       try {
         await rename(this.indexPath, `${this.indexPath}.corrupt-${Date.now()}`);
       } catch {
         /* best-effort forensic rename */
+      }
+      try {
+        await writeJsonAtomic(this.indexPath, { version: 1, corrupt: true, byPath: {}, papers: {} });
+      } catch {
+        /* best-effort sentinel */
       }
       throw new RuntimeError('PAPER_INDEX_CORRUPT', '文献索引已损坏，拒绝覆盖写入', 503);
     }

@@ -2207,6 +2207,23 @@ export class AgentDockRuntime {
     }
   }
 
+  /**
+   * 网络重放带同一 clientMessageId 时，先查去重窗口再展开文献：
+   * 否则文献副本已丢时 expand 会 422，调用方拿不到已入队任务。
+   */
+  async peekRecentSendByClientMessageId(sessionId: string, clientMessageId: string): Promise<(TaskRecord & { queuedAhead: number }) | undefined> {
+    const id = clientMessageId.trim();
+    if (!id) return undefined;
+    this.pruneRecentSends();
+    const seen = this.recentSends.get(`${sessionId}\u0000id\u0000${id}`);
+    if (!seen) return undefined;
+    if (seen.pending) return seen.pending;
+    if (seen.task && !RETRIED_SEND_STATUSES.has(seen.task.status)) {
+      return { ...seen.task, queuedAhead: seen.queuedAhead ?? 0 };
+    }
+    return undefined;
+  }
+
   async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string) {
     const { session } = await this.active(id);
     if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot send while session is ${session.state}`, 409);

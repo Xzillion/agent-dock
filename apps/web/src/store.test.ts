@@ -420,6 +420,11 @@ describe('Paper Reading store actions', () => {
     expect(state().tabs).toHaveLength(1);
     expect(state().tabs[0]).toMatchObject({ paperId: 'missing:MapReduce', paperPage: 3 });
 
+    // 文库仍未命中时连点应复用同一占位标签
+    state().jumpPaperPage('ses-miss', 4, 'quote-again', undefined, undefined, undefined, 'MapReduce');
+    expect(state().tabs).toHaveLength(1);
+    expect(state().tabs[0]).toMatchObject({ paperId: 'missing:MapReduce', paperPage: 4 });
+
     state().jumpPaperPage('ses-miss', 8, 'quote2', 'eeeeeeeeeeeeeeeeeeeeeeee', 'MapReduce', '/stale/MapReduce.pdf', 'MapReduce');
     expect(state().tabs).toHaveLength(1);
     expect(state().tabs[0]).toMatchObject({

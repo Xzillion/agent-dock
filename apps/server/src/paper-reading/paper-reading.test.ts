@@ -568,8 +568,10 @@ describe('PaperReadingStore & routes', () => {
     await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
       .rejects.toMatchObject({ code: 'PAPER_INDEX_CORRUPT', statusCode: 503 });
 
-    // 损坏文件应被改名保留，不得被仅含新文献的空索引覆盖
-    expect(existsSync(store.indexPath)).toBe(false);
+    // 哨兵 index 保留 corrupt 状态；下一次打开仍 503，不会当成空库覆盖
+    expect(existsSync(store.indexPath)).toBe(true);
+    await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
+      .rejects.toMatchObject({ code: 'PAPER_INDEX_CORRUPT', statusCode: 503 });
     const stillReadable = await store.getPaper(paperA.paperId);
     expect(stillReadable?.paperId).toBe(paperA.paperId);
   });

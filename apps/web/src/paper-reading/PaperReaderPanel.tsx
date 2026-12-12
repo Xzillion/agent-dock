@@ -324,9 +324,16 @@ export function PaperReaderPanel({
   // or auto-resume the session's last opened PDF when reopening Reading Mode.
   useEffect(() => {
     if (disabledReason) return;
-    // missing: 占位不是可打开的文献 ID；保留 title 让 openDocument 走「找不到」提示。
-    const resolvedPaperId = initialPaperId && !initialPaperId.startsWith('missing:') ? initialPaperId : undefined;
-    const targetKey = initialPath ? `path:${initialPath}` : resolvedPaperId ? `id:${resolvedPaperId}` : initialTitle ? `missing:${initialTitle}` : undefined;
+    // missing: 占位只做本地提示，不要发仅含 title 的 /papers/open（服务端会 400）。
+    const isMissingPlaceholder = Boolean(initialPaperId?.startsWith('missing:'));
+    const resolvedPaperId = initialPaperId && !isMissingPlaceholder ? initialPaperId : undefined;
+    const targetKey = initialPath
+      ? `path:${initialPath}`
+      : resolvedPaperId
+        ? `id:${resolvedPaperId}`
+        : isMissingPlaceholder
+          ? `missing:${initialPaperId}`
+          : undefined;
     const normPath = (p?: string) => p?.replace(/\\/g, '/').replace(/\/+$/, '');
     const alreadyLoaded = Boolean(
       paper
@@ -337,6 +344,15 @@ export function PaperReaderPanel({
     );
     if (targetKey && targetKey !== lastOpenedKeyRef.current) {
       lastOpenedKeyRef.current = targetKey;
+      if (isMissingPlaceholder && initialTitle?.trim()) {
+        setOpeningPaper(false);
+        setOpenError(L(
+          `《${initialTitle.trim()}》已关闭且找不到原文件（可能已被移动或删除）。`,
+          `"${initialTitle.trim()}" was closed and its file could not be found (it may have been moved or deleted).`
+        ));
+        setLibraryOpen(false);
+        return;
+      }
       if (!alreadyLoaded) {
         void openDocument({
           ...(initialPath ? { path: initialPath } : {}),

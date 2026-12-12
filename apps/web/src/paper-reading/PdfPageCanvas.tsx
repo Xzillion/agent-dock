@@ -4,7 +4,6 @@ import { MessageSquareText } from 'lucide-react';
 import { HoverTooltip } from '../HoverTooltip';
 import {
   convertPdfJsAnnotationsToNative,
-  joinPdfTextForSearch,
   PAPER_COLOR_META,
   pdfRectToViewportRect,
   type NativePdfAnnotation,
@@ -270,7 +269,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
     };
   }, [pdfDoc, pageNumber, scale, visible]);
 
-  // 跨 span 拼接后再匹配，与 PaperReaderPanel 的 joinPdfTextForSearch 计数对齐
+  // 跨 span 逐字符拼接后再匹配；词间空格由构造 parts 时写入，与搜索栏归一化一致
   useEffect(() => {
     const query = searchQuery?.trim().toLowerCase();
     const textContainer = textLayerRef.current;
@@ -317,8 +316,8 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
         }
       }
 
-      const haystack = joinPdfTextForSearch(parts);
-      // joinPdfTextForSearch 会 trim；charMap 与 trim 前 parts 对齐时需去掉首尾空白对应项
+      // parts 已是逐字符（词间空格单独占一项），不能再用 joinPdfTextForSearch（会在字符间插空格）。
+      const haystack = parts.join('').replace(/\s+/g, ' ').trim().toLowerCase();
       let mapStart = 0;
       while (mapStart < parts.length && parts[mapStart] === ' ') mapStart++;
       let mapEnd = parts.length;

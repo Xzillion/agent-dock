@@ -691,6 +691,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200
       ? rawClientMessageId.trim()
       : undefined;
+    const createClaim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
+    const createRole: 'master' | 'session' = createClaim?.kind === 'session' ? 'session' : 'master';
+    // 先校验文献文件可读（用 master 跳过会话归属），避免 start 后因 422 留下孤儿会话。
+    if (trimmedInitialPrompt) {
+      await expandPaperReadingAgentPrompt(paperReadingStore, 'preflight', 'master', trimmedInitialPrompt);
+    }
     const session = await runtime.start({
       agentId,
       cwd,
@@ -705,9 +711,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ...(deferStart !== undefined ? { deferStart } : {})
     });
     if (!trimmedInitialPrompt) return session;
-    // 与 /send 一致：带 [paper:…] 时必须展开成可读 PDF，失败直接拒掉，避免 202/建会话却没挂文献。
-    const createClaim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
-    const createRole: 'master' | 'session' = createClaim?.kind === 'session' ? 'session' : 'master';
+    // 建会话后再按真实 sessionId / 分享角色做一次展开（含会话归属校验）。
     const expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, createRole, trimmedInitialPrompt);
     const initialTask = clientMessageId || expandedInitial
       ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', expandedInitial ?? trimmedInitialPrompt, undefined, undefined, clientMessageId)
@@ -814,6 +818,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200 ? rawClientMessageId.trim() : undefined;
     const claim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
     const role: 'master' | 'session' = claim?.kind === 'session' ? 'session' : 'master';
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    // 幂等重放：先返回已入队任务，避免文献副本已丢时 expand 422 挡住重放。
+    if (clientMessageId && typeof runtime.peekRecentSendByClientMessageId === 'function') {
+      const replay = await runtime.peekRecentSendByClientMessageId(request.params.id, clientMessageId);
+      if (replay) {
+        assistantSendGuard?.onDispatched?.();
+        return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(replay) : replay });
+      }
+    }
     const expandedAgentPrompt = await expandPaperReadingAgentPrompt(paperReadingStore, request.params.id, role, prompt);
     // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
@@ -821,7 +834,6 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     assistantSendGuard?.onDispatched?.();
-    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(task) : task });
   });
   // 会话名单独一条路由，不并进 /config：那个的语义是「真的去调 agent 切运行时配置」，
@@ -988,7 +1000,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         ? recent.map(event => redactEventForShare(event))
         : recent;
     }
-    if (request.query.compact === 'thinking') return runtime.getCompactedEvents(request.params.id, Number(request.query.after ?? 0));
+    if (request.query.compact === 'thinking') {
+      const compacted = await runtime.getCompactedEvents(request.params.id, Number(request.query.after ?? 0));
+      return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+        ? compacted.map(event => redactEventForShare(event))
+        : compacted;
+    }
     // 原始事件回放不给 limit：调用方要的就是完整历史，截断即功能回归，所以改成流式写出
     // （响应体与原来逐字节相同，服务端不再持有整份）。合并分支仍走内存——合并结果小一个量级
     // （实测最重会话 235 MB → 29.8 MB），且它的体积由主时间线首屏决定，属于另一件事。

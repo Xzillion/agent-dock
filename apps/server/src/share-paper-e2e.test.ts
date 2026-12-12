@@ -60,7 +60,9 @@ describe('share paper reading gate e2e', () => {
       getTasks: vi.fn(async () => [leakTask]),
       getTurns: vi.fn(async () => []),
       getRecentEvents: vi.fn(async () => shareEvents),
+      getCompactedEvents: vi.fn(async () => shareEvents),
       dispatch: vi.fn(async () => leakTask),
+      peekRecentSendByClientMessageId: vi.fn(async () => undefined),
       steerQueued: vi.fn(async () => ({ ...leakTask, steerOutcome: 'injected' as const })),
       updateQueued: vi.fn(async () => leakTask)
     };
@@ -168,5 +170,15 @@ describe('share paper reading gate e2e', () => {
     expect(exportRes.statusCode).toBe(200);
     expect(exportRes.body).toContain('[文件] [redacted]');
     expect(exportRes.body).not.toContain('private.pdf');
+
+    const compact = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/ses_share/events?compact=thinking&t=${sessionToken}`,
+      ...remote
+    });
+    expect(compact.statusCode).toBe(200);
+    const compactBody = JSON.stringify(compact.json());
+    expect(compactBody).toContain('[文件] [redacted]');
+    expect(compactBody).not.toContain('private.pdf');
   });
 });
