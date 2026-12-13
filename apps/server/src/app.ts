@@ -45,7 +45,7 @@ import { registerSourceRouterRoutes } from './sources-router/routes.js';
 import type { SourceRouterService } from './sources-router/service.js';
 import { registerTerminalWebSockets } from './terminal-ws.js';
 import { registerFsRoutes } from './fs-routes.js';
-import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './paper-reading/routes.js';
+import { expandPaperReadingAgentPrompt, hasPaperReadingTag, registerPaperReadingRoutes } from './paper-reading/routes.js';
 import { isSessionShareRequest, redactEventForShare, redactTaskForShare } from './share-view.js';
 import { PaperReadingStore, writeJsonAtomic } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
@@ -713,6 +713,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     });
     if (!trimmedInitialPrompt) return session;
     try {
+      if (session.sshHost && hasPaperReadingTag(trimmedInitialPrompt)) {
+        throw new RuntimeError('REMOTE_SESSION_UNSUPPORTED', `SSH 远端会话（${session.sshHost}）暂不支持本机文献引用`, 400);
+      }
       // 分享角色需按真实 sessionId 再校验归属；master 复用预检展开，避免二次展开窗口丢文献。
       if (createRole === 'session') {
         expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, 'session', trimmedInitialPrompt);
@@ -835,7 +838,17 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(replay) : replay });
       }
     }
-    const expandedAgentPrompt = await expandPaperReadingAgentPrompt(paperReadingStore, request.params.id, role, prompt);
+    let targetSshHost: string | undefined;
+    if (hasPaperReadingTag(prompt) && typeof runtime.getSession === 'function') {
+      targetSshHost = (await runtime.getSession(request.params.id))?.sshHost;
+    }
+    const expandedAgentPrompt = await expandPaperReadingAgentPrompt(
+      paperReadingStore,
+      request.params.id,
+      role,
+      prompt,
+      targetSshHost ? { sshHost: targetSshHost } : undefined
+    );
     // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
     const task = origin || clientMessageId || expandedAgentPrompt

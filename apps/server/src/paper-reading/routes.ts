@@ -13,7 +13,14 @@ import {
   resolveExistingInside,
   WorkspacePathError
 } from '../fs-paths.js';
-import { annotationInSession, paperAllowsSession, PaperReadingStore } from './store.js';
+import {
+  annotationInSession,
+  MAX_PDF_BYTES,
+  normalizePathKey,
+  paperAllowsSession,
+  paperIdFromPdfBytes,
+  PaperReadingStore
+} from './store.js';
 import { exportAnnotatedPdf } from './pdf-export.js';
 import { openSseStream } from '../sse-stream.js';
 import type { LlmEndpointService } from '../llm/service.js';
@@ -35,6 +42,10 @@ export interface PaperReadingRoutesOptions {
 
 const PAPER_ID_TAG_RE = /\[paper:([a-f0-9]{12,64})\]/i;
 
+export function hasPaperReadingTag(prompt: string): boolean {
+  return PAPER_ID_TAG_RE.test(prompt);
+}
+
 /**
  * 当用户消息包含阅读模式的 `[paper:<paperId>]` 引用时，在服务端内部解析出真实可读的 PDF 路径并
  * 拼成与「先在左侧上传文件」完全一致的 `[文件] <path>` 前缀交给 Agent（作为 agentPrompt），
@@ -44,10 +55,14 @@ export async function expandPaperReadingAgentPrompt(
   store: PaperReadingStore,
   sessionId: string,
   role: 'master' | 'session',
-  prompt: string
+  prompt: string,
+  options?: { sshHost?: string }
 ): Promise<string | undefined> {
   const match = PAPER_ID_TAG_RE.exec(prompt);
   if (!match) return undefined;
+  if (options?.sshHost) {
+    throw new RuntimeError('REMOTE_SESSION_UNSUPPORTED', `SSH 远端会话（${options.sshHost}）暂不支持本机文献引用`, 400);
+  }
   const paperId = match[1]!;
   const resolved = await store.resolveReadablePdfPath(paperId).catch(() => undefined);
   // 有 [paper:…] 却解析失败时必须 fail-closed：否则 /send 仍 202，气泡带标记、Agent 却没挂上文献。
@@ -65,6 +80,9 @@ export async function expandPaperReadingAgentPrompt(
   }
   if (isSensitivePath(resolved.path) || isSensitivePath(realPath)) {
     throw new RuntimeError('PAPER_PATH_UNAVAILABLE', '文献路径不可用于 Agent 附件', 422);
+  }
+  if (/[\r\n]/.test(resolved.path) || /[\r\n]/.test(realPath)) {
+    throw new RuntimeError('PAPER_PATH_UNAVAILABLE', '文献路径包含非法换行字符', 422);
   }
   const citationRule = `[AgentDock 阅读模式引用规范] 禁止在句子中间或括号内穿插页码引用；请先把每一段完整说完，仅在关键段落末尾附最多 1 个定位标记（格式：第 N 页「引用该处的完整原文句子」；若同时引用多篇文档，请在页码前加书名号如《${resolved.record.title}》第 N 页「完整原文句子」），非关键段不引用，整条回答不超过 3–5 处。`;
   return `[文件] ${resolved.path}\n${citationRule}\n\n${prompt}`;
@@ -337,10 +355,20 @@ export async function registerPaperReadingRoutes(
     const seenPaths = new Set<string>();
     const items: PaperCandidateItem[] = [];
 
-    const enrichSummary = (absPath: string) => {
-      const key = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
-      const paperId = index.byPath[key];
-      return paperId ? index.papers[paperId] : undefined;
+    const enrichSummary = async (absPath: string, fileSize: number) => {
+      const rawKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+      // 先按与 store 一致的真实路径键查索引，再兼容旧索引里未规范化的原始路径键。
+      const paperId = index.byPath[normalizePathKey(absPath)] ?? index.byPath[rawKey];
+      const summary = paperId ? index.papers[paperId] : undefined;
+      if (!summary) return undefined;
+      // 先 O(1) 比对字节数，再校验内容哈希：避免原地替换 PDF 后把旧标题与批注错贴到新文件上。
+      if (summary.size !== fileSize || fileSize > MAX_PDF_BYTES) return undefined;
+      try {
+        const bytes = await readFile(absPath);
+        return paperIdFromPdfBytes(bytes) === summary.paperId ? summary : undefined;
+      } catch {
+        return undefined;
+      }
     };
 
     const uploadDir = join(uploadsRoot, session.id);
@@ -349,9 +377,9 @@ export async function registerPaperReadingRoutes(
       readUploadOriginalNames(uploadDir)
     ]);
     for (const file of uploads) {
-      const summary = enrichSummary(file.absolute);
+      const summary = await enrichSummary(file.absolute, file.size);
       if (summary) seenPaperIds.add(summary.paperId);
-      seenPaths.add(process.platform === 'win32' ? file.absolute.toLowerCase() : file.absolute);
+      seenPaths.add(normalizePathKey(file.absolute));
       const displayName = uploadNames[file.name] || file.name;
       const defaultTitle = displayName.replace(/\.pdf$/i, '');
       const summaryTitleIsHash = summary ? /^\d{10,}-[a-f0-9]{8,}$/i.test(summary.title) : false;
@@ -373,10 +401,10 @@ export async function registerPaperReadingRoutes(
 
     const workspacePdfs = await scanWorkspacePdfs(session.cwd);
     for (const file of workspacePdfs) {
-      const normPath = process.platform === 'win32' ? file.absolute.toLowerCase() : file.absolute;
+      const normPath = normalizePathKey(file.absolute);
       if (seenPaths.has(normPath)) continue;
       seenPaths.add(normPath);
-      const summary = enrichSummary(file.absolute);
+      const summary = await enrichSummary(file.absolute, file.size);
       if (summary) seenPaperIds.add(summary.paperId);
       items.push({
         source: 'workspace',
@@ -429,41 +457,71 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const body = request.body ?? {};
 
-    if (body.paperId && !body.path) {
-      const resolved = await store.resolveReadablePdfPath(body.paperId);
-      if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献或其 PDF 文件已被移走', 404);
-      assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能打开本会话的文献');
-      return {
-        paper: paperForRole(resolved.record, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
-        fileUrl: fileUrlFor(session.id, resolved.record.paperId)
-      };
-    }
+    const requestedPaperId = body.paperId?.trim() || undefined;
+    const requestedPath = body.path?.trim() || undefined;
 
-    if (!body.path) {
-      throw new RuntimeError('INVALID_PATH', '缺少 path 或 paperId 参数', 400);
-    }
-
-    let resolvedPath: { absolute: string; isUpload: boolean };
-    try {
-      resolvedPath = resolveAllowedPdfPath({
-        userPath: body.path,
-        cwd: session.cwd,
-        sessionId: session.id,
-        role
-      });
-    } catch (error) {
-      // 如果原始上传路径已过期但 paperId 已有持久化副本，自动兜底到 pinned 副本。
-      if (body.paperId) {
-        const fallback = await store.resolveReadablePdfPath(body.paperId);
-        if (fallback && (role === 'master' || paperAllowsSession(fallback.record, session.id))) {
+    // 提供 paperId 时始终以 paperId 为身份基准，避免已有标签重挂载时因原路径被新 PDF 占用而静默切换文献。
+    if (requestedPaperId) {
+      const resolved = await store.resolveReadablePdfPath(requestedPaperId);
+      if (resolved) {
+        assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能打开本会话的文献');
+        return {
+          paper: paperForRole(resolved.record, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
+          fileUrl: fileUrlFor(session.id, resolved.record.paperId)
+        };
+      }
+      if (requestedPath) {
+        let candidate: { absolute: string; isUpload: boolean } | undefined;
+        try {
+          candidate = resolveAllowedPdfPath({
+            userPath: requestedPath,
+            cwd: session.cwd,
+            sessionId: session.id,
+            role
+          });
+        } catch (error) {
+          if (error instanceof RuntimeError && (error.code === 'FORBIDDEN' || error.code === 'SENSITIVE_FILE_BLOCKED')) {
+            throw error;
+          }
+          candidate = undefined;
+        }
+        if (candidate) {
+          const existingRecord = await store.getPaper(requestedPaperId);
+          if (existingRecord) {
+            assertSessionAccess(existingRecord, role, session.id, '会话分享链接只能打开本会话的文献');
+          }
+          let uploadOriginalName: string | undefined;
+          if (candidate.isUpload) {
+            const uploadNames = await readUploadOriginalNames(join(uploadsRoot, session.id));
+            uploadOriginalName = uploadNames[basename(candidate.absolute)];
+          }
+          const paper = await store.openPaper({
+            filePath: candidate.absolute,
+            ...(uploadOriginalName ? { fileName: uploadOriginalName } : {}),
+            ...(body.title ? { title: body.title } : uploadOriginalName ? { title: uploadOriginalName.replace(/\.pdf$/i, '') } : {}),
+            sessionId: session.id,
+            pinCopy: true,
+            expectedPaperId: requestedPaperId
+          });
           return {
-            paper: paperForRole(fallback.record, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
-            fileUrl: fileUrlFor(session.id, fallback.record.paperId)
+            paper: paperForRole(paper, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
+            fileUrl: fileUrlFor(session.id, paper.paperId)
           };
         }
       }
-      throw error;
+      throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献或其 PDF 文件已被移走或替换', 404);
     }
+
+    if (!requestedPath) {
+      throw new RuntimeError('INVALID_PATH', '缺少 path 或 paperId 参数', 400);
+    }
+
+    const resolvedPath = resolveAllowedPdfPath({
+      userPath: requestedPath,
+      cwd: session.cwd,
+      sessionId: session.id,
+      role
+    });
 
     let uploadOriginalName: string | undefined;
     if (resolvedPath.isUpload) {

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -23,9 +23,9 @@ const MAX_TAGS = 20;
 const MAX_TAG_LENGTH = 48;
 const MAX_RECTS = 120;
 const MAX_ANNOTATIONS_PER_PAPER = 2000;
-const MAX_PDF_BYTES = 80 * 1024 * 1024;
-/** 文献不可变副本目录总上限：超限时按 mtime 淘汰最旧的 .pdf（保留刚写入的那份）。 */
-const MAX_PINNED_FILES_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_PDF_BYTES = 80 * 1024 * 1024;
+/** 文献不可变副本目录硬上限（2 GiB）：达到上限直接 507 拒绝写入，不做后台静默淘汰。 */
+export const MAX_PINNED_FILES_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_SESSION_IDS = 200;
 
 interface PaperIndexEntry {
@@ -56,9 +56,74 @@ function emptyIndex(): PaperIndexFile {
   return { version: 1, byPath: {}, papers: {} };
 }
 
-function normalizePathKey(filePath: string): string {
-  const resolved = resolve(filePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+/**
+ * 统一路径索引键：优先经 realpathSync 消除软链别名（如 macOS `/var` → `/private/var`），
+ * 文件不存在或不可达时回退为 `resolve(filePath)`；Windows 下统一小写。
+ */
+export function normalizePathKey(filePath: string): string {
+  let canonical = resolve(filePath);
+  try {
+    canonical = realpathSync(canonical);
+  } catch { /* 目标已删或不可达时回退 resolve 结果 */ }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isValidIndexEntry(value: unknown, expectedPaperId: string): value is PaperIndexEntry {
+  if (!isPlainRecord(value)) return false;
+  return value.paperId === expectedPaperId
+    && typeof value.title === 'string'
+    && typeof value.fileName === 'string'
+    && typeof value.size === 'number'
+    && Number.isFinite(value.size)
+    && typeof value.lastPath === 'string'
+    && typeof value.annotationCount === 'number'
+    && Number.isFinite(value.annotationCount)
+    && typeof value.lastPage === 'number'
+    && Number.isFinite(value.lastPage)
+    && typeof value.updatedAt === 'string';
+}
+
+function parseValidIndex(raw: string): PaperIndexFile | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!isPlainRecord(parsed) || parsed.version !== 1 || parsed.corrupt === true) return undefined;
+  if (!isPlainRecord(parsed.byPath) || !isPlainRecord(parsed.papers)) return undefined;
+  for (const value of Object.values(parsed.byPath)) {
+    if (typeof value !== 'string') return undefined;
+  }
+  for (const [id, entry] of Object.entries(parsed.papers)) {
+    if (!isValidIndexEntry(entry, id)) return undefined;
+  }
+  return {
+    version: 1,
+    byPath: parsed.byPath as Record<string, string>,
+    papers: parsed.papers as Record<string, PaperIndexEntry>
+  };
+}
+
+function indexEntryFromRecord(record: PaperDocumentRecord): PaperIndexEntry {
+  return {
+    paperId: record.paperId,
+    title: record.title,
+    fileName: record.fileName,
+    size: record.size,
+    ...(record.pageCount !== undefined ? { pageCount: record.pageCount } : {}),
+    lastPath: record.lastPath,
+    ...(record.lastSessionId ? { lastSessionId: record.lastSessionId } : {}),
+    ...(record.sessionIds?.length ? { sessionIds: record.sessionIds } : {}),
+    ...(record.pinnedPath ? { pinnedPath: record.pinnedPath } : {}),
+    annotationCount: record.annotations.length,
+    lastPage: record.readingState.lastPage,
+    updatedAt: record.updatedAt
+  };
 }
 
 function isGeneratedUploadFilename(name: string): boolean {
@@ -142,7 +207,7 @@ function isValidPaperId(paperId: string): boolean {
   return /^[a-f0-9]{16,64}$/.test(paperId);
 }
 
-function paperIdFromPdfBytes(bytes: Buffer): string {
+export function paperIdFromPdfBytes(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex').slice(0, 24);
 }
 
@@ -172,13 +237,15 @@ export class PaperReadingStore {
   readonly papersDir: string;
   readonly filesDir: string;
   readonly indexPath: string;
+  private readonly maxPinnedFilesBytes: number;
   private readonly locks = new Map<string, Promise<unknown>>();
 
-  constructor(rootDir?: string) {
+  constructor(rootDir?: string, options?: { maxPinnedFilesBytes?: number }) {
     this.rootDir = rootDir ?? join(homedir(), '.agentdock', 'paper-reading');
     this.papersDir = join(this.rootDir, 'papers');
     this.filesDir = join(this.rootDir, 'files');
     this.indexPath = join(this.rootDir, 'index.json');
+    this.maxPinnedFilesBytes = options?.maxPinnedFilesBytes ?? MAX_PINNED_FILES_BYTES;
   }
 
   private withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -226,120 +293,123 @@ export class PaperReadingStore {
     return entries;
   }
 
-  /** 淘汰可安全删除的旧副本。刚写入的 keepPaperId 优先保留。返回淘汰后总字节数。 */
-  async enforcePinnedFilesQuota(keepPaperId?: string): Promise<number> {
+  /** 写入新 pin 前校验硬配额：超限时直接 507，不做后台静默淘汰以免破坏已入队任务或唯一副本。 */
+  private async ensurePinnedQuotaForNewFile(newBytes: number): Promise<void> {
     const entries = await this.measurePinnedFiles();
-    let total = entries.reduce((sum, entry) => sum + entry.size, 0);
-    if (total <= MAX_PINNED_FILES_BYTES) return total;
-    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-    for (const entry of entries) {
-      if (total <= MAX_PINNED_FILES_BYTES) break;
-      if (keepPaperId && entry.paperId === keepPaperId) continue;
-      // 上传目录会被 7 天 GC；只有工作区仍可读的副本才算「可淘汰」。
-      if (!(await this.hasDurableAlternateSource(entry.paperId, entry.path))) continue;
-      try {
-        await rm(entry.path, { force: true });
-        total -= entry.size;
-      } catch { /* best-effort */ }
-    }
-    return total;
-  }
-
-  /** 写入新 pin 前确保配额：无法腾出空间则拒绝，避免目录持续超过上限。 */
-  private async ensurePinnedQuotaForNewFile(newBytes: number, keepPaperId: string): Promise<void> {
-    const entries = await this.measurePinnedFiles();
-    let total = entries.reduce((sum, entry) => sum + entry.size, 0);
-    if (total + newBytes <= MAX_PINNED_FILES_BYTES) return;
-    total = await this.enforcePinnedFilesQuota(keepPaperId);
-    if (total + newBytes > MAX_PINNED_FILES_BYTES) {
+    const total = entries.reduce((sum, entry) => sum + entry.size, 0);
+    if (total + newBytes > this.maxPinnedFilesBytes) {
       throw new RuntimeError('PAPER_STORAGE_FULL', '文献固定副本目录已满，请清理后再打开', 507);
     }
   }
 
-  /** 上传路径会过期，不能当作 pin 之外的持久源。 */
-  private isEphemeralUploadPath(filePath: string): boolean {
-    const normalized = filePath.replace(/\\/g, '/').toLowerCase();
-    return normalized.includes('/.agentdock/uploads/');
-  }
-
-  /** 除指定 pin 外，是否还有内容匹配且不会被上传 GC 清掉的可读源。 */
-  private async hasDurableAlternateSource(paperId: string, pinnedPath: string): Promise<boolean> {
-    const record = await this.getPaper(paperId);
-    if (!record?.lastPath) return false;
-    if (normalizePathKey(record.lastPath) === normalizePathKey(pinnedPath)) return false;
-    if (this.isEphemeralUploadPath(record.lastPath)) return false;
-    if (!existsSync(record.lastPath)) return false;
-    try {
-      const bytes = await readFile(record.lastPath);
-      return paperIdFromPdfBytes(bytes) === paperId;
-    } catch {
-      return false;
+  private parsePaperRecord(raw: string, expectedPaperId: string): PaperDocumentRecord {
+    const parsed = JSON.parse(raw) as PaperDocumentRecord;
+    if (!isPlainRecord(parsed) || parsed.paperId !== expectedPaperId) {
+      throw new Error('invalid paper record');
     }
+    return {
+      ...parsed,
+      annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
+      readingState: parsed.readingState && typeof parsed.readingState === 'object'
+        ? {
+            lastPage: normalizePageNumber(parsed.readingState.lastPage, 1),
+            ...(typeof parsed.readingState.zoom === 'number' && Number.isFinite(parsed.readingState.zoom) ? { zoom: parsed.readingState.zoom } : {}),
+            ...(typeof parsed.readingState.darkMode === 'boolean' ? { darkMode: parsed.readingState.darkMode } : {}),
+            updatedAt: typeof parsed.readingState.updatedAt === 'string' ? parsed.readingState.updatedAt : parsed.updatedAt
+          }
+        : { lastPage: 1, updatedAt: parsed.updatedAt }
+    };
   }
 
-  private async readIndex(): Promise<PaperIndexFile> {
-    let raw: string;
+  /**
+   * 从唯一真相源 `papers/*.json` 全量重建 `index.json` 派生缓存。
+   * 仅在 `__index__` 锁内调用；单篇损坏记录跳过而不阻塞其余健康文献。
+   */
+  private async rebuildIndexLocked(): Promise<PaperIndexFile> {
+    const index = emptyIndex();
+    let names: string[];
     try {
-      raw = await readFile(this.indexPath, 'utf8');
+      names = await readdir(this.papersDir);
     } catch (error) {
-      // ENOENT = 首次安装或尚无索引。损坏路径会原地写成 corrupt 哨兵，不会先删出空窗。
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyIndex();
-      throw new RuntimeError('PAPER_INDEX_UNAVAILABLE', '文献索引暂时不可用', 503);
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        await writeJsonAtomic(this.indexPath, index).catch(() => undefined);
+        return index;
+      }
+      throw error;
     }
-    try {
-      const parsed = JSON.parse(raw) as Partial<PaperIndexFile> & { corrupt?: boolean };
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('index root must be object');
-      }
-      // 损坏后写入的哨兵：后续请求继续 503，不会因备份改名后的 ENOENT 被当成空库。
-      if (parsed.corrupt === true) {
-        throw new RuntimeError('PAPER_INDEX_CORRUPT', '文献索引已损坏，拒绝覆盖写入', 503);
-      }
-      return {
-        version: 1,
-        byPath: parsed.byPath && typeof parsed.byPath === 'object' && !Array.isArray(parsed.byPath) ? parsed.byPath : {},
-        papers: parsed.papers && typeof parsed.papers === 'object' && !Array.isArray(parsed.papers) ? parsed.papers : {}
-      };
-    } catch (error) {
-      if (error instanceof RuntimeError) throw error;
-      // 先法医备份，再原地原子写成哨兵——中间读者要么看到旧坏 JSON，要么看到哨兵，不会 ENOENT。
+    const records: PaperDocumentRecord[] = [];
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const paperId = name.slice(0, -5);
+      if (!isValidPaperId(paperId)) continue;
       try {
-        await writeFile(`${this.indexPath}.corrupt-${Date.now()}`, raw, 'utf8');
-      } catch {
-        /* best-effort forensic copy */
-      }
-      try {
-        await writeJsonAtomic(this.indexPath, { version: 1, corrupt: true, byPath: {}, papers: {} });
-      } catch {
-        /* best-effort sentinel */
-      }
-      throw new RuntimeError('PAPER_INDEX_CORRUPT', '文献索引已损坏，拒绝覆盖写入', 503);
+        const raw = await readFile(join(this.papersDir, name), 'utf8');
+        records.push(this.parsePaperRecord(raw, paperId));
+      } catch { /* 单篇损坏不阻断全库索引重建 */ }
     }
-  }
-
-  private async upsertIndexEntry(record: PaperDocumentRecord): Promise<void> {
-    await this.withLock('__index__', async () => {
-      const index = await this.readIndex();
-      index.byPath[normalizePathKey(record.lastPath)] = record.paperId;
+    // 按 updatedAt 升序写入 byPath，同路径发生替换时以最新记录为准。
+    records.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+    for (const record of records) {
+      index.papers[record.paperId] = indexEntryFromRecord(record);
+      if (record.lastPath) {
+        index.byPath[normalizePathKey(record.lastPath)] = record.paperId;
+      }
       if (record.pinnedPath) {
         index.byPath[normalizePathKey(record.pinnedPath)] = record.paperId;
       }
-      index.papers[record.paperId] = {
-        paperId: record.paperId,
-        title: record.title,
-        fileName: record.fileName,
-        size: record.size,
-        ...(record.pageCount !== undefined ? { pageCount: record.pageCount } : {}),
-        lastPath: record.lastPath,
-        ...(record.lastSessionId ? { lastSessionId: record.lastSessionId } : {}),
-        ...(record.sessionIds?.length ? { sessionIds: record.sessionIds } : {}),
-        ...(record.pinnedPath ? { pinnedPath: record.pinnedPath } : {}),
-        annotationCount: record.annotations.length,
-        lastPage: record.readingState.lastPage,
-        updatedAt: record.updatedAt
-      };
-      await writeJsonAtomic(this.indexPath, index);
+    }
+    await writeJsonAtomic(this.indexPath, index).catch(() => undefined);
+    return index;
+  }
+
+  private async readIndex(): Promise<PaperIndexFile> {
+    try {
+      const raw = await readFile(this.indexPath, 'utf8');
+      const valid = parseValidIndex(raw);
+      if (valid) return valid;
+    } catch {
+      /* 缺失或不可读，进入锁内重建 */
+    }
+    return this.withLock('__index__', async () => {
+      try {
+        const raw = await readFile(this.indexPath, 'utf8');
+        const valid = parseValidIndex(raw);
+        if (valid) return valid;
+      } catch {
+        /* 仍无效，重建 */
+      }
+      return this.rebuildIndexLocked();
     });
+  }
+
+  /**
+   * 同步派生缓存 `index.json`：主数据 `papers/<id>.json` 已原子落盘，
+   * 若索引损坏则全量重建；若缓存落盘本身遇到瞬时 I/O 错误则尽力移除旧缓存，绝不对已提交写入抛 503。
+   */
+  private async syncIndexBestEffort(record: PaperDocumentRecord): Promise<void> {
+    try {
+      await this.withLock('__index__', async () => {
+        let index: PaperIndexFile | undefined;
+        try {
+          const raw = await readFile(this.indexPath, 'utf8');
+          index = parseValidIndex(raw);
+        } catch {
+          index = undefined;
+        }
+        if (!index) {
+          await this.rebuildIndexLocked();
+          return;
+        }
+        index.byPath[normalizePathKey(record.lastPath)] = record.paperId;
+        if (record.pinnedPath) {
+          index.byPath[normalizePathKey(record.pinnedPath)] = record.paperId;
+        }
+        index.papers[record.paperId] = indexEntryFromRecord(record);
+        await writeJsonAtomic(this.indexPath, index);
+      });
+    } catch {
+      await rm(this.indexPath, { force: true }).catch(() => undefined);
+    }
   }
 
   async readIndexSnapshot(): Promise<PaperIndexFile> {
@@ -363,24 +433,17 @@ export class PaperReadingStore {
 
   async getPaper(paperId: string): Promise<PaperDocumentRecord | undefined> {
     if (!isValidPaperId(paperId)) return undefined;
+    let raw: string;
     try {
-      const raw = await readFile(this.paperFilePath(paperId), 'utf8');
-      const parsed = JSON.parse(raw) as PaperDocumentRecord;
-      if (!parsed || typeof parsed !== 'object' || parsed.paperId !== paperId) return undefined;
-      return {
-        ...parsed,
-        annotations: Array.isArray(parsed.annotations) ? parsed.annotations : [],
-        readingState: parsed.readingState && typeof parsed.readingState === 'object'
-          ? {
-              lastPage: normalizePageNumber(parsed.readingState.lastPage, 1),
-              ...(typeof parsed.readingState.zoom === 'number' && Number.isFinite(parsed.readingState.zoom) ? { zoom: parsed.readingState.zoom } : {}),
-              ...(typeof parsed.readingState.darkMode === 'boolean' ? { darkMode: parsed.readingState.darkMode } : {}),
-              updatedAt: typeof parsed.readingState.updatedAt === 'string' ? parsed.readingState.updatedAt : parsed.updatedAt
-            }
-          : { lastPage: 1, updatedAt: parsed.updatedAt }
-      };
+      raw = await readFile(this.paperFilePath(paperId), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+      throw new RuntimeError('PAPER_RECORD_UNAVAILABLE', '文献记录暂时不可读', 503);
+    }
+    try {
+      return this.parsePaperRecord(raw, paperId);
     } catch {
-      return undefined;
+      throw new RuntimeError('PAPER_RECORD_CORRUPT', '文献记录已损坏，拒绝覆盖', 503);
     }
   }
 
@@ -390,6 +453,7 @@ export class PaperReadingStore {
     fileName?: string;
     sessionId?: string;
     pinCopy?: boolean;
+    expectedPaperId?: string;
   }): Promise<PaperDocumentRecord> {
     const info = await stat(input.filePath);
     if (!info.isFile()) {
@@ -407,6 +471,9 @@ export class PaperReadingStore {
       throw new RuntimeError('INVALID_PDF', '文件不是有效的 PDF 文档', 400);
     }
     const paperId = paperIdFromPdfBytes(bytes);
+    if (input.expectedPaperId && paperId !== input.expectedPaperId) {
+      throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献或其 PDF 文件已被替换', 404);
+    }
     const diskFileName = basename(input.filePath);
     const preferredFileName = input.fileName?.trim() || diskFileName;
     const rawRequestedTitle = input.title?.trim();
@@ -415,23 +482,23 @@ export class PaperReadingStore {
       : (!isGeneratedUploadFilename(preferredFileName) ? defaultTitleFromName(preferredFileName) : undefined);
 
     return this.withLock(paperId, async () => {
+      const existing = await this.getPaper(paperId);
       const now = new Date().toISOString();
       let pinnedPath: string | undefined;
       const targetPinned = this.pinnedPdfPath(paperId);
       if (input.pinCopy || existsSync(targetPinned)) {
-        if (!existsSync(targetPinned)) {
-          await this.ensurePinnedQuotaForNewFile(bytes.length, paperId);
+        await this.withLock('__pins__', async () => {
+          if (existsSync(targetPinned)) return;
+          await this.ensurePinnedQuotaForNewFile(bytes.length);
           await mkdir(this.filesDir, { recursive: true });
           const tmpPdf = `${targetPinned}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
           // 写入已哈希的同一份 bytes，避免等锁期间源路径被替换后 pin 到错误内容。
           await writeFile(tmpPdf, bytes);
           await rename(tmpPdf, targetPinned);
-          await this.enforcePinnedFilesQuota(paperId);
-        }
+        });
         pinnedPath = targetPinned;
       }
 
-      const existing = await this.getPaper(paperId);
       let next: PaperDocumentRecord;
       if (existing) {
         const existingHasGeneratedTitle = isGeneratedUploadFilename(existing.fileName)
@@ -473,7 +540,7 @@ export class PaperReadingStore {
       }
 
       await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.syncIndexBestEffort(next);
       return next;
     });
   }
@@ -560,7 +627,7 @@ export class PaperReadingStore {
         updatedAt: now
       };
       await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.syncIndexBestEffort(next);
       return next;
     });
   }
@@ -600,7 +667,7 @@ export class PaperReadingStore {
         updatedAt: now
       };
       await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.syncIndexBestEffort(next);
       return { annotation, paper: next };
     });
   }
@@ -637,7 +704,7 @@ export class PaperReadingStore {
         updatedAt: now
       };
       await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.syncIndexBestEffort(next);
       return { annotation: updated, paper: next };
     });
   }
@@ -662,7 +729,7 @@ export class PaperReadingStore {
         updatedAt: now
       };
       await writeJsonAtomic(this.paperFilePath(paperId), next);
-      await this.upsertIndexEntry(next);
+      await this.syncIndexBestEffort(next);
       return { deleted: true, paper: next };
     });
   }

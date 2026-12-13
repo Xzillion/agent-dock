@@ -988,7 +988,7 @@ export function PaperReaderPanel({
           lastOpenedKeyRef.current = item.paperId ? `id:${item.paperId}` : `path:${item.path}`;
           void openDocument({
             ...(item.source === 'library' && item.paperId ? { paperId: item.paperId } : { path: item.path }),
-            title: item.title
+            ...(item.source === 'workspace' ? {} : { title: item.title })
           });
         }}
         className={`group flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${

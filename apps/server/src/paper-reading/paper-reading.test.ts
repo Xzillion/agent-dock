@@ -488,7 +488,7 @@ describe('PaperReadingStore & routes', () => {
     const exportRes = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${paper.paperId}/export-pdf` });
     expect(exportRes.statusCode).toBe(200);
 
-    // 无 pin、仅 lastPath 指向敏感软链时，读取前 realpath 复验仍应 403
+    // 无 pin、仅 lastPath 指向敏感软链时：内容不同直接哈希失配；内容碰巧相同时路由层仍须 403
     const unpinnedDir = makeTempDir('paper-toctou-unpin-');
     const unpinnedStore = new PaperReadingStore(join(unpinnedDir, 'store'));
     const only = join(unpinnedDir, 'only.pdf');
@@ -496,9 +496,29 @@ describe('PaperReadingStore & routes', () => {
     const rec = await unpinnedStore.openPaper({ filePath: only, sessionId: 'ses-1', pinCopy: false });
     rmSync(only);
     symlinkSync(join(sshDir, 'id_rsa.pdf'), only);
-    // 内容已变（敏感文件字节不同）→ resolve 找不到匹配；若内容碰巧相同也会被路由层敏感路径拦住
     const resolved = await unpinnedStore.resolveReadablePdfPath(rec.paperId);
     expect(resolved).toBeUndefined();
+
+    // 同字节 PDF 放在 .ssh 下：store 哈希校验通过，但 /file 与 /export-pdf 仍被 assertReadableRealPath 403 拦截
+    const sameBytesSshPdf = join(sshDir, 'same-bytes.pdf');
+    writeFileSync(sameBytesSshPdf, MINIMAL_PDF);
+    rmSync(only);
+    symlinkSync(sameBytesSshPdf, only);
+    const resolvedSameBytes = await unpinnedStore.resolveReadablePdfPath(rec.paperId);
+    expect(resolvedSameBytes).toBeDefined();
+    const { app: unpinnedApp, runtime: unpinnedRuntime } = createFakeApp(unpinnedDir, homeDir);
+    await registerPaperReadingRoutes(unpinnedApp, unpinnedRuntime, { store: unpinnedStore, homeDir });
+    const blockedFileRes = await unpinnedApp.inject({
+      method: 'GET',
+      url: `/api/sessions/ses-1/papers/${rec.paperId}/file`
+    });
+    expect(blockedFileRes.statusCode).toBe(403);
+    const blockedExportRes = await unpinnedApp.inject({
+      method: 'GET',
+      url: `/api/sessions/ses-1/papers/${rec.paperId}/export-pdf`
+    });
+    expect(blockedExportRes.statusCode).toBe(403);
+    await unpinnedApp.close();
 
     await app.close();
   });
@@ -574,42 +594,169 @@ describe('PaperReadingStore & routes', () => {
     await expect(store.readVerifiedPdfBytes(paper.paperId)).resolves.toBeUndefined();
   });
 
-  it('does not treat upload lastPath as a durable alternate when evicting pins', async () => {
-    const dir = makeTempDir('paper-pin-upload-');
-    const store = new PaperReadingStore(join(dir, 'store'));
-    const uploadPath = join(dir, '.agentdock', 'uploads', 'ses-1', 'tmp.pdf');
-    mkdirSync(join(dir, '.agentdock', 'uploads', 'ses-1'), { recursive: true });
-    writeFileSync(uploadPath, MINIMAL_PDF);
-    const paper = await store.openPaper({ filePath: uploadPath, sessionId: 'ses-1', pinCopy: true });
-    expect(existsSync(store.pinnedPdfPath(paper.paperId))).toBe(true);
-    // 模拟上传 GC：删掉原件后，配额淘汰不得拿掉唯一 pin
-    rmSync(uploadPath, { force: true });
-    const before = await store.resolveReadablePdfPath(paper.paperId);
-    expect(before?.path).toBe(store.pinnedPdfPath(paper.paperId));
-    await store.enforcePinnedFilesQuota('other-keep');
-    expect(existsSync(store.pinnedPdfPath(paper.paperId))).toBe(true);
+  it('enforces a hard pin quota with 507 without evicting existing pinned copies', async () => {
+    const dir = makeTempDir('paper-pin-quota-');
+    const store = new PaperReadingStore(join(dir, 'store'), { maxPinnedFilesBytes: MINIMAL_PDF.length + 10 });
+    const pdfA = join(dir, 'a.pdf');
+    const pdfB = join(dir, 'b.pdf');
+    const otherPdf = Buffer.from('%PDF-1.4\nsecond-paper-content\n%%EOF\n', 'latin1');
+    writeFileSync(pdfA, MINIMAL_PDF);
+    writeFileSync(pdfB, otherPdf);
+
+    const paperA = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: true });
+    expect(existsSync(store.pinnedPdfPath(paperA.paperId))).toBe(true);
+
+    // 超出硬上限直接 507，且已固定的 paperA 副本不被后台静默淘汰
+    await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
+      .rejects.toMatchObject({ code: 'PAPER_STORAGE_FULL', statusCode: 507 });
+    expect(existsSync(store.pinnedPdfPath(paperA.paperId))).toBe(true);
   });
 
-  it('does not clobber the paper index when index.json is corrupt', async () => {
-    const dir = makeTempDir('paper-index-corrupt-');
+  it('rebuilds corrupt or structurally invalid index.json from papers/*.json without failing commits', async () => {
+    const dir = makeTempDir('paper-index-rebuild-');
     const store = new PaperReadingStore(join(dir, 'store'));
     const pdfA = join(dir, 'a.pdf');
     const pdfB = join(dir, 'b.pdf');
+    const pdfBBytes = Buffer.from('%PDF-1.4\npaper-b-unique\n%%EOF\n', 'latin1');
     writeFileSync(pdfA, MINIMAL_PDF);
-    writeFileSync(pdfB, MINIMAL_PDF);
+    writeFileSync(pdfB, pdfBBytes);
+
     const paperA = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: true });
-    const before = await store.readIndexSnapshot();
-    expect(before.papers[paperA.paperId]).toBeDefined();
+    const paperB = await store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true });
 
+    // 1) index.json 语法损坏时，新建批注正常落盘并自动从 papers/*.json 完整重建索引（不返回半提交 503）
     writeFileSync(store.indexPath, '{not-json');
-    await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
-      .rejects.toMatchObject({ code: 'PAPER_INDEX_CORRUPT', statusCode: 503 });
+    const created = await store.createAnnotation(paperA.paperId, {
+      page: 1,
+      quote: 'survivor',
+      rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.02 }]
+    });
+    expect(created.paper.annotations).toHaveLength(1);
+    const rebuiltAfterSyntax = await store.readIndexSnapshot();
+    expect(rebuiltAfterSyntax.papers[paperA.paperId]?.annotationCount).toBe(1);
+    expect(rebuiltAfterSyntax.papers[paperB.paperId]).toBeDefined();
 
-    // 哨兵 index 保留 corrupt 状态；下一次打开仍 503，不会当成空库覆盖
-    expect(existsSync(store.indexPath)).toBe(true);
-    await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
-      .rejects.toMatchObject({ code: 'PAPER_INDEX_CORRUPT', statusCode: 503 });
-    const stillReadable = await store.getPaper(paperA.paperId);
-    expect(stillReadable?.paperId).toBe(paperA.paperId);
+    // 2) index.json 结构字段损坏（如 papers: null）时同样触发全量重建，不会覆盖抹掉其他文献
+    writeFileSync(store.indexPath, JSON.stringify({ version: 1, byPath: {}, papers: null }));
+    const rebuiltAfterShape = await store.readIndexSnapshot();
+    expect(rebuiltAfterShape.papers[paperA.paperId]?.annotationCount).toBe(1);
+    expect(rebuiltAfterShape.papers[paperB.paperId]).toBeDefined();
+
+    // 3) 单篇真相源 papers/<id>.json 损坏时拒绝覆盖（fail-closed 503）
+    writeFileSync(join(store.papersDir, `${paperA.paperId}.json`), '{broken-record');
+    await expect(store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: true }))
+      .rejects.toMatchObject({ code: 'PAPER_RECORD_CORRUPT', statusCode: 503 });
+  });
+
+  it('matches index entries for symlinked workspaces (e.g. macOS /var -> /private/var) without duplicating library items', async () => {
+    const homeDir = makeTempDir('paper-link-home-');
+    const realWs = makeTempDir('paper-link-real-');
+    const linkParent = makeTempDir('paper-link-parent-');
+    const linkedWs = join(linkParent, 'ws-link');
+    symlinkSync(realWs, linkedWs, 'dir');
+    writeFileSync(join(realWs, 'linked.pdf'), MINIMAL_PDF);
+
+    const { app, runtime, store } = createFakeApp(linkedWs, homeDir);
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+    const openRes = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/open', payload: { path: 'linked.pdf' } });
+    expect(openRes.statusCode).toBe(200);
+    const paperId = openRes.json().paper.paperId as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses-1/papers/${paperId}/annotations`,
+      payload: { page: 1, quote: 'q', rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.02 }] }
+    });
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/sessions/ses-1/papers' });
+    const items = listRes.json().items as Array<{ source: string; paperId?: string; annotationCount: number }>;
+    const matching = items.filter(item => item.paperId === paperId);
+    expect(matching).toHaveLength(1);
+    expect(matching[0]!.source).toBe('workspace');
+    expect(matching[0]!.annotationCount).toBe(1);
+
+    await app.close();
+  });
+
+  it('verifies content hash before enriching workspace list items and prefers paperId over replaced path on open', async () => {
+    const homeDir = makeTempDir('paper-replace-home-');
+    const ws = makeTempDir('paper-replace-ws-');
+    const pdfPath = join(ws, 'draft.pdf');
+    writeFileSync(pdfPath, MINIMAL_PDF);
+
+    const { app, runtime, store } = createFakeApp(ws, homeDir);
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+    const openA = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/ses-1/papers/open',
+      payload: { path: 'draft.pdf', title: 'Original Paper A' }
+    });
+    expect(openA.statusCode).toBe(200);
+    const paperAId = openA.json().paper.paperId as string;
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses-1/papers/${paperAId}/annotations`,
+      payload: { page: 1, quote: 'A quote', rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.02 }] }
+    });
+
+    // 原地替换 draft.pdf 为同长度不同内容的新 PDF B（覆盖 size 相同但哈希不同的边界）
+    const replacedSameSize = Buffer.from(MINIMAL_PDF.toString('latin1').replace('Count 0', 'Count 1'), 'latin1');
+    expect(replacedSameSize.length).toBe(MINIMAL_PDF.length);
+    writeFileSync(pdfPath, replacedSameSize);
+
+    // 列表不得把 A 的标题与批注贴到 B 上，且必须保留 A 的独立 library 行
+    const listRes = await app.inject({ method: 'GET', url: '/api/sessions/ses-1/papers' });
+    const items = listRes.json().items as Array<{ source: string; path: string; title: string; paperId?: string; annotationCount: number }>;
+    const wsRow = items.find(i => i.source === 'workspace' && i.path === 'draft.pdf');
+    const libRow = items.find(i => i.source === 'library' && i.paperId === paperAId);
+    expect(wsRow).toBeDefined();
+    expect(wsRow!.title).toBe('draft');
+    expect(wsRow!.paperId).toBeUndefined();
+    expect(wsRow!.annotationCount).toBe(0);
+    expect(libRow).toBeDefined();
+    expect(libRow!.title).toBe('Original Paper A');
+    expect(libRow!.annotationCount).toBe(1);
+
+    // 恢复已有标签同时传 paperId + path 时，以 paperId 为准，不会静默切到新 PDF B
+    const reopenByIdAndPath = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/ses-1/papers/open',
+      payload: { paperId: paperAId, path: 'draft.pdf' }
+    });
+    expect(reopenByIdAndPath.statusCode).toBe(200);
+    expect(reopenByIdAndPath.json().paper.paperId).toBe(paperAId);
+    expect(reopenByIdAndPath.json().paper.title).toBe('Original Paper A');
+
+    // 即使副本丢失，带 paperId 的打开请求也不能把被替换的 draft.pdf 当成 paperA
+    rmSync(store.pinnedPdfPath(paperAId), { force: true });
+    const missingById = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/ses-1/papers/open',
+      payload: { paperId: paperAId, path: 'draft.pdf' }
+    });
+    expect(missingById.statusCode).toBe(404);
+
+    await app.close();
+  });
+
+  it('rejects paper prompt expansion for SSH remote sessions and newline paths', async () => {
+    const dir = makeTempDir('paper-expand-guards-');
+    const store = new PaperReadingStore(join(dir, 'store'));
+    const pdfPath = join(dir, 'ok.pdf');
+    writeFileSync(pdfPath, MINIMAL_PDF);
+    const paper = await store.openPaper({ filePath: pdfPath, sessionId: 'ses-1', pinCopy: true });
+
+    await expect(
+      expandPaperReadingAgentPrompt(store, 'ses-ssh', 'master', `解释 [paper:${paper.paperId}]`, { sshHost: 'gpu-host' })
+    ).rejects.toMatchObject({ code: 'REMOTE_SESSION_UNSUPPORTED', statusCode: 400 });
+
+    // POSIX 合法多行文件名（未 pin 时）不得原样拼进 [文件] 提示行
+    if (process.platform !== 'win32') {
+      const nlPath = join(dir, 'line1\nline2.pdf');
+      writeFileSync(nlPath, Buffer.from('%PDF-1.4\nnewline-path-doc\n%%EOF\n', 'latin1'));
+      const nlPaper = await store.openPaper({ filePath: nlPath, sessionId: 'ses-1', pinCopy: false });
+      await expect(
+        expandPaperReadingAgentPrompt(store, 'ses-1', 'master', `解释 [paper:${nlPaper.paperId}]`)
+      ).rejects.toMatchObject({ code: 'PAPER_PATH_UNAVAILABLE', statusCode: 422 });
+    }
   });
 });
