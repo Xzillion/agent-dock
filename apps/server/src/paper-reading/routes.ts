@@ -543,6 +543,53 @@ export async function registerPaperReadingRoutes(
     };
   });
 
+  /** 仅会话所有者可清理当前工作区内的可安全释放 PDF 固定副本（原件仍在工作区且未被排队/运行中任务引用）。 */
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/papers/cache/prune', async request => {
+    const role = getRole(request);
+    if (role !== 'master') {
+      throw new RuntimeError('PAPER_CACHE_PRUNE_FORBIDDEN', '仅会话所有者可清理文献固定副本缓存', 403);
+    }
+    const session = await runtime.getSession(request.params.id);
+    if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
+
+    const protectedPaperIds = new Set<string>();
+    const protectedPaths = new Set<string>();
+    const maybeRuntime = runtime as unknown as {
+      listSessions?: () => Promise<Array<{ id: string }>>;
+      getTasks?: (sessionId: string) => Promise<Array<{ status?: string; prompt?: string; sentPrompt?: string }>>;
+    };
+    if (typeof maybeRuntime.listSessions === 'function' && typeof maybeRuntime.getTasks === 'function') {
+      try {
+        const allSessions = await maybeRuntime.listSessions();
+        for (const item of allSessions) {
+          const tasks = await maybeRuntime.getTasks(item.id);
+          for (const task of tasks) {
+            if (task.status !== 'queued' && task.status !== 'running') continue;
+            const combined = `${task.prompt ?? ''}\n${task.sentPrompt ?? ''}`;
+            for (const match of combined.matchAll(/\[paper:([a-f0-9]{16,64})(?:[^\]\r\n]*)\]/gi)) {
+              if (match[1]) protectedPaperIds.add(match[1].toLowerCase());
+            }
+            for (const match of combined.matchAll(/([a-f0-9]{16,64})\.pdf/gi)) {
+              if (match[1]) protectedPaperIds.add(match[1].toLowerCase());
+            }
+            for (const match of combined.matchAll(/\[文件\]\s+([^\r\n]+)/g)) {
+              const p = match[1]?.trim();
+              if (p) protectedPaths.add(p);
+            }
+          }
+        }
+      } catch {
+        // 无法枚举任务时继续执行当前工作区原件存在性校验
+      }
+    }
+
+    return store.pruneWorkspacePinnedCopies({
+      cwd: session.cwd,
+      protectedPaperIds,
+      protectedPaths
+    });
+  });
+
   app.get<{ Params: { id: string; paperId: string } }>('/api/sessions/:id/papers/:paperId', async request => {
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);

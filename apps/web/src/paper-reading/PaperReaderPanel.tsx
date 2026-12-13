@@ -159,6 +159,7 @@ export function PaperReaderPanel({
   const [openingPaper, setOpeningPaper] = useState(false);
   const [openError, setOpenError] = useState<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
+  const [pruningCache, setPruningCache] = useState(false);
   const [dragActive, setDragActive] = useState(false);
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | undefined>(undefined);
@@ -202,6 +203,40 @@ export function PaperReaderPanel({
   const showNotice = useCallback((text: string) => {
     setNotice(text);
   }, []);
+
+  const handlePruneWorkspaceCache = useCallback(async () => {
+    if (pruningCache) return;
+    setPruningCache(true);
+    try {
+      const res = await api.paperPruneCache(sessionId);
+      if (res.removedCount > 0) {
+        const freedMb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+        setOpenError(undefined);
+        void qc.invalidateQueries({ queryKey: ['session-papers', sessionId] });
+        showNotice(
+          L(
+            `已清理 ${res.removedCount} 份工作区 PDF 缓存（释放 ${freedMb} MB）`,
+            `Pruned ${res.removedCount} workspace PDF cache copy(ies) (${freedMb} MB freed)`
+          )
+        );
+      } else {
+        showNotice(
+          L(
+            '当前工作区没有可安全释放的 PDF 缓存',
+            'No safely removable PDF cache copies in this workspace'
+          )
+        );
+      }
+    } catch (error) {
+      showNotice(
+        error instanceof Error
+          ? error.message
+          : L('清理 PDF 缓存失败', 'Failed to prune PDF cache')
+      );
+    } finally {
+      setPruningCache(false);
+    }
+  }, [L, pruningCache, sessionId, qc, showNotice]);
 
   useEffect(() => {
     if (!notice) return;
@@ -1656,6 +1691,30 @@ export function PaperReaderPanel({
               </div>
             </aside>
           )}
+        </div>
+      )}
+
+      {/* Minimal Reading Mode Footer: Workspace-scoped PDF cache cleanup */}
+      {!disabledReason && (
+        <div className="flex shrink-0 items-center justify-end border-t border-zinc-200/80 bg-zinc-50/70 px-3 py-1">
+          <HoverTooltip
+            content={L(
+              '仅清理当前工作区原件仍完好且未被任务占用的 PDF 固定副本，不影响原文件与批注',
+              'Prune pinned PDF copies whose workspace originals remain intact and unused by active tasks'
+            )}
+            side="top"
+          >
+            <button
+              type="button"
+              data-testid="paper-prune-workspace-cache"
+              disabled={pruningCache}
+              onClick={() => void handlePruneWorkspaceCache()}
+              className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-200/70 hover:text-zinc-800 disabled:opacity-50"
+            >
+              {pruningCache ? <Spinner size={11} /> : <Trash2 size={11} />}
+              <span>{L('清理工作区 PDF 缓存', 'Prune workspace PDF cache')}</span>
+            </button>
+          </HoverTooltip>
         </div>
       )}
 

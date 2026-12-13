@@ -760,4 +760,54 @@ describe('PaperReadingStore & routes', () => {
       ).rejects.toMatchObject({ code: 'PAPER_PATH_UNAVAILABLE', statusCode: 422 });
     }
   });
+
+  it('prunes only safe pinned copies inside the current workspace and skips protected/other-workspace copies', async () => {
+    const homeDir = makeTempDir('paper-prune-home-');
+    const ws1 = makeTempDir('paper-prune-ws1-');
+    const ws2 = makeTempDir('paper-prune-ws2-');
+    const pdf1 = join(ws1, 'safe.pdf');
+    const pdf2 = join(ws1, 'missing-orig.pdf');
+    const pdf3 = join(ws1, 'queued.pdf');
+    const pdfOther = join(ws2, 'other-ws.pdf');
+    writeFileSync(pdf1, Buffer.from('%PDF-1.4\nws1-safe\n%%EOF\n', 'latin1'));
+    writeFileSync(pdf2, Buffer.from('%PDF-1.4\nws1-missing\n%%EOF\n', 'latin1'));
+    writeFileSync(pdf3, Buffer.from('%PDF-1.4\nws1-queued\n%%EOF\n', 'latin1'));
+    writeFileSync(pdfOther, Buffer.from('%PDF-1.4\nws2-other\n%%EOF\n', 'latin1'));
+
+    const { app, runtime, store } = createFakeApp(ws1, homeDir);
+    const p1 = await store.openPaper({ filePath: pdf1, sessionId: 'ses-1', pinCopy: true });
+    const p2 = await store.openPaper({ filePath: pdf2, sessionId: 'ses-1', pinCopy: true });
+    const p3 = await store.openPaper({ filePath: pdf3, sessionId: 'ses-1', pinCopy: true });
+    const pOther = await store.openPaper({ filePath: pdfOther, sessionId: 'ses-2', pinCopy: true });
+
+    // 删除 pdf2 原件，使其固定副本成为唯一可读副本
+    rmSync(pdf2);
+
+    // 模拟排队任务正在引用 p3
+    const fakeRt = runtime as unknown as {
+      listSessions: () => Promise<Array<{ id: string }>>;
+      getTasks: (id: string) => Promise<Array<{ status: string; prompt: string }>>;
+    };
+    fakeRt.listSessions = async () => [{ id: 'ses-1' }];
+    fakeRt.getTasks = async () => [{ status: 'queued', prompt: `总结 [paper:${p3.paperId}]` }];
+
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+
+    const pruneRes = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/cache/prune' });
+    expect(pruneRes.statusCode).toBe(200);
+    const body = pruneRes.json();
+    expect(body.removedCount).toBe(1);
+    expect(body.freedBytes).toBeGreaterThan(0);
+    expect(body.skippedCount).toBe(2);
+
+    // p1 固定副本已释放，但通过工作区原件仍可正常读取
+    expect(existsSync(store.pinnedPdfPath(p1.paperId))).toBe(false);
+    expect(await store.readVerifiedPdfBytes(p1.paperId)).toBeTruthy();
+    // p2（唯一副本）、p3（排队任务引用）、pOther（其他工作区）均被保留
+    expect(existsSync(store.pinnedPdfPath(p2.paperId))).toBe(true);
+    expect(existsSync(store.pinnedPdfPath(p3.paperId))).toBe(true);
+    expect(existsSync(store.pinnedPdfPath(pOther.paperId))).toBe(true);
+
+    await app.close();
+  });
 });

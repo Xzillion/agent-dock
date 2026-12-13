@@ -1732,6 +1732,16 @@ export const api = {
     }),
   paperExportPdfUrl: (sessionId: string, paperId: string) =>
     `/api/sessions/${encodeURIComponent(sessionId)}/papers/${encodeURIComponent(paperId)}/export-pdf`,
+  paperPruneCache: (sessionId: string) =>
+    json<{
+      removedCount: number;
+      freedBytes: number;
+      skippedCount: number;
+      remainingBytes: number;
+      maxBytes: number;
+    }>(`/api/sessions/${encodeURIComponent(sessionId)}/papers/cache/prune`, {
+      method: 'POST'
+    }),
   paperTranslateStream: (
     sessionId: string,
     body: { text: string; title?: string; page?: number },

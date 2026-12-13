@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import {
   ANNOTATION_COLORS,
@@ -588,6 +588,129 @@ export class PaperReadingStore {
       if (hit) return hit;
     }
     return undefined;
+  }
+
+  /**
+   * 仅清理当前工作区内的可安全释放固定副本：
+   * 1) 原文件必须仍在 cwd 内且内容哈希仍等于 paperId（绝不删除唯一可读副本）；
+   * 2) 跳过正被排队/运行中任务引用的文献或固定路径；
+   * 3) 按 paperId -> __pins__ 与 openPaper 一致的锁顺序执行，避免死锁。
+   */
+  async pruneWorkspacePinnedCopies(options: {
+    cwd: string;
+    protectedPaperIds?: ReadonlySet<string>;
+    protectedPaths?: ReadonlySet<string>;
+  }): Promise<{
+    removedCount: number;
+    freedBytes: number;
+    skippedCount: number;
+    remainingBytes: number;
+    maxBytes: number;
+  }> {
+    const resolvedCwd = (() => {
+      try {
+        return realpathSync(resolve(options.cwd));
+      } catch {
+        return resolve(options.cwd);
+      }
+    })();
+    const resolvedFilesDir = (() => {
+      try {
+        return realpathSync(resolve(this.filesDir));
+      } catch {
+        return resolve(this.filesDir);
+      }
+    })();
+    const isInside = (target: string, root: string): boolean => {
+      const rel = relative(root, target);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    };
+
+    const entries = await this.measurePinnedFiles();
+    let removedCount = 0;
+    let freedBytes = 0;
+    let skippedCount = 0;
+
+    for (const entry of entries) {
+      const record = await this.getPaper(entry.paperId);
+      if (!record?.lastPath) continue;
+      let realOriginal: string;
+      try {
+        realOriginal = realpathSync(record.lastPath);
+      } catch {
+        // 原文件已不存在（如已清理的上传副本）或不可读，不属于可安全释放的工作区副本
+        if (isInside(resolve(record.lastPath), resolvedCwd)) {
+          skippedCount += 1;
+        }
+        continue;
+      }
+      if (!isInside(realOriginal, resolvedCwd) || isInside(realOriginal, resolvedFilesDir)) {
+        continue;
+      }
+
+      const realPinned = (() => {
+        try {
+          return realpathSync(entry.path);
+        } catch {
+          return resolve(entry.path);
+        }
+      })();
+      if (
+        options.protectedPaperIds?.has(entry.paperId)
+        || options.protectedPaths?.has(entry.path)
+        || options.protectedPaths?.has(realPinned)
+      ) {
+        skippedCount += 1;
+        continue;
+      }
+
+      const outcome = await this.withLock(entry.paperId, async () =>
+        this.withLock('__pins__', async () => {
+          if (!existsSync(entry.path)) return 'gone' as const;
+          let currentOriginal: string;
+          try {
+            currentOriginal = realpathSync(record.lastPath);
+          } catch {
+            return 'skipped' as const;
+          }
+          if (!isInside(currentOriginal, resolvedCwd) || isInside(currentOriginal, resolvedFilesDir)) {
+            return 'outside' as const;
+          }
+          try {
+            const origBytes = await readFile(currentOriginal);
+            if (paperIdFromPdfBytes(origBytes) !== entry.paperId) return 'skipped' as const;
+          } catch {
+            return 'skipped' as const;
+          }
+          await rm(entry.path, { force: true });
+          const latest = await this.getPaper(entry.paperId);
+          if (latest?.pinnedPath) {
+            const { pinnedPath: _removed, ...rest } = latest;
+            const updated: PaperDocumentRecord = { ...rest, updatedAt: new Date().toISOString() };
+            await writeJsonAtomic(this.paperFilePath(entry.paperId), updated);
+            await this.syncIndexBestEffort(updated);
+          }
+          return 'removed' as const;
+        })
+      );
+
+      if (outcome === 'removed') {
+        removedCount += 1;
+        freedBytes += entry.size;
+      } else if (outcome === 'skipped') {
+        skippedCount += 1;
+      }
+    }
+
+    const remainingEntries = await this.measurePinnedFiles();
+    const remainingBytes = remainingEntries.reduce((sum, item) => sum + item.size, 0);
+    return {
+      removedCount,
+      freedBytes,
+      skippedCount,
+      remainingBytes,
+      maxBytes: this.maxPinnedFilesBytes
+    };
   }
 
   /**
