@@ -1,10 +1,10 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 language: "zh-CN"
-tone_instructions: "保持克制、简洁、直接，仅指出真实缺陷、并发竞态、安全边界、资源泄漏与关键测试缺口；忽略纯风格微调、命名偏好与冗余客套。"
+tone_instructions: "保持克制、简洁、直接，仅指出 Critical/Major 级别的真实缺陷、并发竞态、安全边界、资源泄漏与关键测试缺口；Minor、Nitpick、纯风格微调、命名偏好一律不要提出。"
 early_access: false
 
 reviews:
-  profile: "chill"
+  profile: "quiet"
   auto_approvals:
     enabled: false
   high_level_summary: true
