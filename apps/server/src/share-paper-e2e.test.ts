@@ -171,13 +171,30 @@ describe('share paper reading gate e2e', () => {
     expect(patchRes.statusCode).toBe(200);
     expect(patchRes.json()?.sentPrompt).toContain('[文件] [redacted]');
 
-    // 分享导出禁止 redact=false，且默认导出也要裁掉 [文件] 路径
+    // 分享导出禁止 redact=false 以及关闭/缩窄 redactRules，且默认导出也要裁掉 [文件] 路径
     const rawExport = await app.inject({
       method: 'GET',
       url: `/api/sessions/ses_share/trace/export?format=json&redact=false&t=${sessionToken}`,
       ...remote
     });
     expect(rawExport.statusCode).toBe(403);
+
+    for (const bypass of ['none', '', 'tokens']) {
+      const bypassRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/ses_share/trace/export?format=json&redactRules=${bypass}&t=${sessionToken}`,
+        ...remote
+      });
+      expect(bypassRes.statusCode).toBe(403);
+    }
+
+    const fullRulesRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/ses_share/trace/export?format=json&redactRules=all&t=${sessionToken}`,
+      ...remote
+    });
+    expect(fullRulesRes.statusCode).toBe(200);
+    expect(fullRulesRes.headers['x-agentdock-trace-redacted']).toBe('true');
 
     const exportRes = await app.inject({
       method: 'GET',

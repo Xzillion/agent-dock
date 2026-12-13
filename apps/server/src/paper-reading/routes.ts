@@ -567,7 +567,7 @@ export async function registerPaperReadingRoutes(
     assertReadableRealPath(verified.path, { role, cwd: session.cwd, sessionId: session.id });
     const etag = `"paper-${verified.record.paperId}-${verified.bytes.length}"`;
     reply.header('ETag', etag);
-    reply.header('Cache-Control', 'private, max-age=3600');
+    reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     if (request.headers['if-none-match'] === etag) {
       return reply.code(304).send();

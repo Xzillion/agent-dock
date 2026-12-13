@@ -142,6 +142,7 @@ describe('PaperReadingStore & routes', () => {
     const fileRes = await app.inject({ method: 'GET', url: fileUrl });
     expect(fileRes.statusCode).toBe(200);
     expect(fileRes.headers['content-type']).toBe('application/pdf');
+    expect(fileRes.headers['cache-control']).toBe('no-store');
     expect(fileRes.rawPayload.equals(MINIMAL_PDF)).toBe(true);
 
     // ETag conditional request returns 304

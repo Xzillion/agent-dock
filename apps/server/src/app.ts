@@ -12,6 +12,7 @@ import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { builtinAgents } from '@agent-dock/agent-dock-config';
 import { getActiveServerLocale } from './locale-service.js';
 import {
+  TRACE_REDACTION_RULE_IDS,
   createRuntimeTraceDataSource,
   normalizeTraceExportFormat,
   normalizeTraceExportLang,
@@ -1141,9 +1142,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         throw new RuntimeError('INVALID_EXPORT_REDACT', `Unsupported redact value: ${String(rawRedact)} (expected true or false)`, 400);
       }
     }
-    // 分享令牌不得关掉脱敏：否则导出可直接带出 sentPrompt 里的宿主机文献路径。
+    // 分享令牌不得关掉脱敏或缩窄脱敏规则：必须始终使用完整脱敏策略。
     if (share && redact === false) {
-      throw new RuntimeError('SHARE_REDACT_REQUIRED', '分享链接导出必须启用脱敏', 403);
+      throw new RuntimeError('SHARE_REDACT_REQUIRED', '分享链接导出必须启用完整脱敏规则', 403);
     }
     const rawRedactRules = request.query.redactRules;
     let redactRules: TraceRedactionRuleId[] | undefined;
@@ -1156,7 +1157,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
           400
         );
       }
+      if (share && redactRules.length < TRACE_REDACTION_RULE_IDS.length) {
+        throw new RuntimeError('SHARE_REDACT_REQUIRED', '分享链接导出必须启用完整脱敏规则', 403);
+      }
     }
+    const effectiveRedact = share ? true : redact;
+    const effectiveRedactRules = share ? [...TRACE_REDACTION_RULE_IDS] : redactRules;
     const baseDataSource = createRuntimeTraceDataSource(runtime, {
       config: options.config ?? options.lark?.config
     });
@@ -1175,8 +1181,8 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ...(scope === 'task' && taskId ? { taskId } : {}),
       format,
       lang,
-      ...(redact !== undefined ? { redact } : {}),
-      ...(redactRules !== undefined ? { redactRules } : {})
+      ...(effectiveRedact !== undefined ? { redact: effectiveRedact } : {}),
+      ...(effectiveRedactRules !== undefined ? { redactRules: effectiveRedactRules } : {})
     });
     const inline = request.query.download === '0' || request.query.download === 'false';
     reply.header('Content-Type', prepared.contentType);
